@@ -48,7 +48,27 @@ HORIZONS = [7, 14]
 # Dynamic per-timestep channels. discharge_m3s is all-NaN (mask 0 always)
 # for every target except Ohio -- that is the intended "graceful
 # degradation" behavior under D9, not a bug.
-DYN_COLS = ["do", "chla_ugl", "temp", "tn", "tp", "discharge_m3s"]
+# B3 (2026-08-21): par/phyco/fdom/chla_rfu added as INPUTS ONLY -- never
+# targets (target_channels stays ("do","chla_ugl"), so chla_rfu's
+# instrument-relative scale never contaminates a label). Rationale: Mendota's
+# HF file carries chla_rfu/do/fdom/par/phyco/temp but the model was reading
+# only do+temp there, while the McAfee benchmark uses five (chla_rfu, par,
+# phyco, do, temp). `par` (light) is the direct driver of photosynthetic O2
+# production and appears in 22/36 lake files, so this is a corpus-wide fix,
+# not a Mendota-only one. Absent columns become NaN with mask 0 in
+# build_station_panel_v3 -- graceful degradation, same as discharge_m3s.
+# Lake-file coverage: par 22/36, fdom 10/36, phyco 2/36, chla_rfu 2/36.
+# B3 fix A2 REVERTED 2026-08-21 (kept here as a documented negative result).
+# Extending this list to 19 channels (adding ec, ph, turbidity, water_level_m,
+# precipitation_mm, secchi, nh4, no3, suspended_solids) HURT every target
+# except Tolo: Mendota DO 14d R2 0.614 -> 0.116 (RMSE 1.042 -> 1.578), GA 7d
+# 0.544 -> 0.449, Ohio 7d 0.479 -> 0.357. Cause: dilution. Ohio populates only
+# 4 of 19 slots and GA only 8, so the encoder input went from 32 to 59 numbers
+# per station-day, most of them permanently-masked padding. The aliases for
+# those columns are retained in COLUMN_ALIASES so a per-site channel selector
+# can revisit this properly; the global list stays at the 10 that worked.
+DYN_COLS = ["do", "chla_ugl", "temp", "tn", "tp", "discharge_m3s",
+            "par", "phyco", "fdom", "chla_rfu"]
 N_DYN = len(DYN_COLS)
 
 # Static conditioning vector (D8, arm c / global_cond): 3 site-descriptor
@@ -100,6 +120,20 @@ COLUMN_ALIASES = {
     # every other target/source lake -- handled as S=0 downstream, never a
     # fabricated value (see build_station_panel_v3 / make_windows_v3).
     "salinity": ["salinity", "Salinity (psu)", "Salinity_(psu)", "Salinity"],
+    # B3 fix A2 (2026-08-21): feature parity. The Mendota fix (2 -> 6 input
+    # variables) took its DO RMSE 1.482 -> 1.042 mg/L, beating the LakeBeD-US
+    # benchmark of 1.40; the same starvation existed on every other target.
+    # These are INPUTS ONLY -- target_channels stays ("do","chla_ugl").
+    "ec": ["ec", "EC", "Conductivity", "Specific Conductance"],
+    "ph": ["ph", "PH", "pH"],
+    "turbidity": ["turbidity", "TU", "Turbidity (NTU)", "Turbidity_(NTU)"],
+    "water_level_m": ["water_level_m", "Water Level (m)"],
+    "precipitation_mm": ["precipitation_mm", "Precipitation (mm)"],
+    "secchi": ["secchi", "Secchi Disc Depth (M)", "Secchi_Disc_Depth_(M)"],
+    "nh4": ["nh4", "Ammonia Nitrogen (µg/L)", "Ammonia_Nitrogen_(µg/L)"],
+    "no3": ["no3", "no3no2", "Nitrate Nitrogen (µg/L)", "Nitrate_Nitrogen_(µg/L)"],
+    "suspended_solids": ["suspended_solids", "Suspended Solids (mg/L)",
+                          "Suspended_Solids_(mg/L)"],
 }
 # chla_rfu is deliberately NEVER an alias target for chla_ugl (D9/plan item 1).
 

@@ -73,14 +73,22 @@ class DecayInput(nn.Module):
     "the model sees what is real").
     """
 
-    def __init__(self, n_channels, lookback=LOOKBACK_DEFAULT):
+    def __init__(self, n_channels, lookback=LOOKBACK_DEFAULT, dt_cap=None):
         super().__init__()
         self.C = n_channels
         self.lookback = lookback
+        # B3 (2026-08-21): the staleness cap used to be hard-tied to the
+        # look-back length (14 d). On sparsely sampled sites that SATURATES:
+        # Tolo's median gap is 23 d, so nearly every gap hit the cap, the
+        # model could not tell 20 days stale from 60, gamma sat permanently
+        # at maximum decay, and its inputs were effectively always
+        # climatology. dt_cap decouples the two; None keeps the old
+        # behaviour (cap = lookback) so existing runs reproduce exactly.
+        self.dt_cap = float(lookback if dt_cap is None else dt_cap)
         self.w_raw = nn.Parameter(torch.full((n_channels,), _SOFTPLUS_INV_DECAY_INIT))
 
     def forward(self, x, m, dt_raw, clim):
-        dt_capped = torch.clamp(dt_raw, min=0.0, max=float(self.lookback))
+        dt_capped = torch.clamp(dt_raw, min=0.0, max=self.dt_cap)
 
         # x_last: forward-fill x within the window using m, via cummax on a
         # per-position "last index where m==1" trick (vectorized over the L
@@ -98,7 +106,7 @@ class DecayInput(nn.Module):
         x_decay = gamma * x_last + (1.0 - gamma) * clim
         x_in = m * x + (1.0 - m) * x_decay
 
-        dt_scaled = dt_capped / float(self.lookback)
+        dt_scaled = dt_capped / self.dt_cap
         return torch.cat([x_in, m, dt_scaled], dim=-1)  # [B,S,L,3C]
 
 
@@ -231,7 +239,8 @@ class PISTNN_ST_v3(nn.Module):
 
     def __init__(self, n_dyn_channels, cond_dim=8, hidden=HIDDEN_DIM, d_model=D_MODEL,
                  n_heads=N_HEADS, edge_dim=2, edge_hidden=EDGE_HIDDEN, n_horizons=N_HORIZONS,
-                 lookback=LOOKBACK_DEFAULT, spatial="gated", use_film=False, heads="dual"):
+                 lookback=LOOKBACK_DEFAULT, spatial="gated", use_film=False, heads="dual",
+                 dt_cap=None):
         super().__init__()
         assert spatial in ("off", "gated")
         assert heads in ("dual", "do_only")
@@ -240,7 +249,8 @@ class PISTNN_ST_v3(nn.Module):
         self.heads = heads
         self.n_dyn_channels = n_dyn_channels
 
-        self.decay = DecayInput(n_dyn_channels, lookback)
+        # dt_cap=None -> cap = lookback (pre-B3 behaviour, reproduces exactly)
+        self.decay = DecayInput(n_dyn_channels, lookback, dt_cap=dt_cap)
         d_in = 3 * n_dyn_channels + 2  # +2 for day_sin, day_cos
         self.encoder = TemporalEncoder(d_in, hidden)
         self.attn = StationAttentionGated(d_model, n_heads, edge_dim, edge_hidden) if spatial == "gated" else None

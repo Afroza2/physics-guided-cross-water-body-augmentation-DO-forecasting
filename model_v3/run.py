@@ -101,6 +101,79 @@ def fit_target_scaler(y_log, mask):
 
 
 # ---------------------------------------------------------------------
+# Early-stopping validation splits.
+#
+# Fine-tune (chronological data): the val slice is carved off the tail of
+# the TRAIN portion, immediately before the existing test cut -- it never
+# touches test_idx. With val_frac=0 this degenerates to
+# train_idx=[0,n_train_full), val_idx=[] -- byte-identical to the pre-
+# early-stopping split, which is exactly what --no-early-stop requests.
+#
+# Pretrain (pooled, cross-lake windows, no chronological meaning across
+# the concatenation): val is a random val_frac slice of the pool, drawn
+# from a LOCAL np.random.RandomState(seed) so it never perturbs the
+# global np.random stream train_pistnn's per-epoch shuffle relies on.
+# val_frac=0 again degenerates to "use everything for train", identical
+# to pre-early-stopping behavior.
+# ---------------------------------------------------------------------
+def chronological_split(n, val_frac=0.15, test_frac=0.1):
+    """Returns (train_idx, val_idx, test_idx), chronological, val carved
+    from the tail of the train portion only. Never touches test_idx."""
+    n_train_full = int(round(n * (1 - test_frac)))
+    test_idx = np.arange(n_train_full, n)
+    n_val = int(round(n_train_full * val_frac)) if val_frac > 0 else 0
+    n_val = min(n_val, max(n_train_full - 1, 0))
+    train_idx = np.arange(0, n_train_full - n_val)
+    val_idx = np.arange(n_train_full - n_val, n_train_full)
+    return train_idx, val_idx, test_idx
+
+
+def pool_val_split(n, val_frac, seed):
+    """Random val_frac slice of a pooled (cross-lake) window pool, drawn
+    from a local RandomState so the caller's global np.random stream
+    (train_pistnn's per-epoch shuffle) is untouched. val_frac<=0 ->
+    everything goes to train, val empty."""
+    if val_frac <= 0 or n < 2:
+        return np.arange(n), np.array([], dtype=int)
+    rng = np.random.RandomState(seed)
+    perm = rng.permutation(n)
+    n_val = max(1, int(round(n * val_frac)))
+    n_val = min(n_val, n - 1)
+    val_idx = np.sort(perm[:n_val])
+    train_idx = np.sort(perm[n_val:])
+    return train_idx, val_idx
+
+
+def _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t):
+    """Validation criterion for early stopping: the DATA loss term only
+    (masked_weighted_huber on do [+ head_balance_loss with chla if the
+    model has a chla head]) -- deliberately excludes the physics penalty
+    so the stopping criterion is comparable across --lambda arms (fixed/
+    adaptive/off would otherwise weight physics differently)."""
+    (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
+     phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask) = val_batch
+    was_training = model.training
+    model.eval()
+    with torch.no_grad():
+        do_hat, chla_hat, _, _ = model(
+            X.to(DEVICE), M.to(DEVICE), dt.to(DEVICE), clim.to(DEVICE),
+            day_sin.to(DEVICE), day_cos.to(DEVICE), edge_feats_t,
+            station_mask=station_mask.to(DEVICE),
+            cond_vec=val_cond_t.to(DEVICE) if val_cond_t is not None else None)
+        mask_do = (m_do.to(DEVICE) > 0).float()
+        l_do = L.masked_weighted_huber(do_hat, y_do_log.to(DEVICE), mask_do, m_do.to(DEVICE))
+        if chla_hat is not None:
+            mask_chla = (m_chla.to(DEVICE) > 0).float()
+            l_chla = L.masked_weighted_huber(chla_hat, y_chla_log.to(DEVICE), mask_chla, m_chla.to(DEVICE))
+            l_data = L.head_balance_loss(l_do, l_chla)
+        else:
+            l_data = l_do
+    if was_training:
+        model.train()
+    return float(l_data.item())
+
+
+# ---------------------------------------------------------------------
 # GA edge-asset alignment check (standalone diagnostic, always run --
 # reports "loaded cleanly vs fallback and why" per the handoff spec,
 # independent of whether GA is part of this run's --smoke target list).
@@ -137,8 +210,33 @@ def load_mendota(dd):
 
 
 def load_tolo(dd):
+    """Tolo, SURFACE WATER ONLY.
+
+    B3 fix A1 (2026-08-21): the raw file carries three rows per
+    (station, date) -- 'Surface Water', 'Middle Water', 'Bottom Water'.
+    Nothing filtered them, and build_station_panel_v3's one-row-per-day
+    dedup (data.py:265-266) keeps whichever row sorts first under pandas'
+    UNSTABLE quicksort, so the surviving row was effectively arbitrary.
+    Measured over the 360 (station, date) cells, the surviving chlorophyll
+    value was Surface in 132, Bottom in 116, Middle in 86, ambiguous in 26
+    -- i.e. ~56 % of the labels the model trained on and was scored against
+    were mid- or bottom-water. TM3's surface median is 12.0 ug/L vs a bottom
+    median of 5.10, so this injected a large, non-seasonal, essentially
+    random variance component into the target.
+
+    Every one of the 120 dates x 3 stations has a Surface Water row, so
+    filtering loses NO observations (count stays 120/station) while making
+    the series one physically coherent depth. It also matches the published
+    Tolo baselines, which model TM3 SURFACE chlorophyll (Xiuli 2015, Li 2014).
+    """
     f = dd / "Tolo_1997_2004_wq_v3.csv"
     df = D.parse_datetime(pd.read_csv(f, low_memory=False))
+    if "Depth" in df.columns:
+        n_before = len(df)
+        df = df[df["Depth"].astype(str).str.strip() == "Surface Water"].copy()
+        print(f"  [Tolo] surface-water filter: {n_before} -> {len(df)} rows "
+              f"({df['Station'].nunique()} stations, "
+              f"{df['datetime'].dt.date.nunique()} dates)")
     return df, "Station", "tolo"
 
 
@@ -284,7 +382,22 @@ def compute_physics_terms(do_hat_raw, do_last_obs_raw, do_last_mask, chla_for_ph
 # Core train loop
 # ---------------------------------------------------------------------
 def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs, lr, phase,
-                  cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None):
+                  cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None,
+                  val_batch=None, val_cond_t=None, early_stop=True, patience=20):
+    """`epochs` is the CEILING when early_stop is on (max-epochs-pN) and the
+    EXACT fixed epoch count when early_stop is off (epochs-pN) -- the
+    caller picks which one to pass. Early stopping requires val_batch (a
+    non-empty validation tuple in the same layout as `batch`); if
+    early_stop is True but val_batch is None/empty, training silently
+    falls back to fixed-epoch behavior for `epochs` epochs (no crash --
+    this happens for degenerate/tiny targets where the val carve-out
+    would leave no data).
+
+    Returns (model, violation_history, lambda_history, stop_info) where
+    stop_info = {"early_stop": bool actually used, "stopping_epoch": int
+    (1-indexed, epochs actually run), "best_epoch": int or None,
+    "best_val_loss": float or None}.
+    """
     (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask) = batch
     n = X.shape[0]
@@ -296,6 +409,10 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     Kn, Kp, Tref = phys_params["Kn"], phys_params["Kp"], phys_params["Tref"]
     horizons = D.HORIZONS if horizons is None else horizons  # B2 round-2 fix 4: caller-supplied horizons
     horizons_t = torch.tensor([float(h) for h in horizons]).view(1, 1, -1)
+
+    do_early_stop = bool(early_stop) and val_batch is not None and val_batch[0].shape[0] > 0
+    best_val = float("inf"); best_state = None; best_epoch = None; epochs_since_improve = 0
+    stopping_epoch = epochs
 
     lam_fd, lam_sat = L.LAMBDA_ADAPTIVE_INIT, L.LAMBDA_ADAPTIVE_INIT
     # B2 round-2 fix 1 (root cause 1): running RMS-of-residual normalizers,
@@ -356,7 +473,12 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
 
             l_fd_for_loss, l_sat_for_loss = l_fd, l_sat  # fixed-mode default: raw-unit terms, unchanged
 
-            if lambda_mode == "fixed":
+            if lambda_mode == "off":
+                # B2 round-3: physics OFF (lambda = 0) -- the indispensability
+                # arm for the "physics-guided" claim. Data loss only.
+                lam_fd_use = 0.0
+                lam_sat_use = 0.0
+            elif lambda_mode == "fixed":
                 lam_fd_use = L.lambda_schedule_fixed(phase, epoch, epochs)
                 lam_sat_use = lam_fd_use
             else:
@@ -413,11 +535,44 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
         lambda_history.append((lam_fd_use, lam_sat_use))
         rms_fd_log = rms_ema_fd if rms_ema_fd is not None else float("nan")
         rms_sat_log = rms_ema_sat if rms_ema_sat is not None else float("nan")
+        val_str = ""
+        if do_early_stop:
+            val_loss = _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t)
+            improved = val_loss < best_val - 1e-6
+            if improved:
+                best_val = val_loss; best_epoch = epoch; epochs_since_improve = 0
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            else:
+                epochs_since_improve += 1
+            val_str = f"  val_loss={val_loss:.4f}  best_val={best_val:.4f}  patience={epochs_since_improve}/{patience}"
+
         print(f"    {log_prefix}[phase {phase}] epoch {epoch+1}/{epochs}  loss={ep_loss/max(nb,1):.4f}  "
               f"lambda_fd={lam_fd_use:.5f}  lambda_sat={lam_sat_use:.5f}  "
               f"rms_ema_fd={rms_fd_log:.5f}  rms_ema_sat={rms_sat_log:.5f}  "
-              f"DOsat_violation_rate={v:.4f}  frac_fd={frac_fd:.3f}  frac_sat={frac_sat:.3f}  frac_G={frac_G:.3f}")
-    return model, violation_history, lambda_history
+              f"DOsat_violation_rate={v:.4f}  frac_fd={frac_fd:.3f}  frac_sat={frac_sat:.3f}  frac_G={frac_G:.3f}"
+              f"{val_str}")
+
+        if do_early_stop and epochs_since_improve >= patience:
+            stopping_epoch = epoch + 1
+            print(f"    {log_prefix}[phase {phase}] EARLY STOP at epoch {stopping_epoch} "
+                  f"(no val improvement for {patience} epochs; best epoch {best_epoch+1}, "
+                  f"best_val_loss={best_val:.4f})")
+            break
+    else:
+        stopping_epoch = epochs  # loop ran to completion without breaking
+
+    if do_early_stop and best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"    {log_prefix}[phase {phase}] restored best weights from epoch {best_epoch+1} "
+              f"(val_loss={best_val:.4f}); ran {stopping_epoch} epoch(s) total")
+
+    stop_info = {
+        "early_stop": do_early_stop,
+        "stopping_epoch": stopping_epoch,
+        "best_epoch": (best_epoch + 1) if best_epoch is not None else None,
+        "best_val_loss": best_val if do_early_stop and best_state is not None else None,
+    }
+    return model, violation_history, lambda_history, stop_info
 
 
 def to_tensors(w, edge_dim):
@@ -541,11 +696,24 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     tensors = to_tensors(packed, edge_dim=2)
     cond_t = torch.from_numpy(cond_vecs).float() if cond_vecs is not None else None
 
+    # Early-stop validation split: random val_frac slice of the pooled
+    # window pool (no chronological meaning across concatenated lakes).
+    # --no-early-stop -> val_frac forced to 0 -> pool_val_split returns
+    # everything as train, val empty -- byte-identical to pre-early-
+    # stopping pretrain (tensors used whole, nothing held out).
+    n_pool = tensors[0].shape[0]
+    eff_val_frac = args.val_frac if args.early_stop else 0.0
+    tr_idx, va_idx = pool_val_split(n_pool, eff_val_frac, args.seed)
+    train_tensors = tuple(t[tr_idx] for t in tensors)
+    train_cond_t = cond_t[tr_idx] if cond_t is not None else None
+    val_tensors = tuple(t[va_idx] for t in tensors) if len(va_idx) > 0 else None
+    val_cond_t = cond_t[va_idx] if (cond_t is not None and len(va_idx) > 0) else None
+
     set_seed(args.seed)
     heads = "dual" if args.chla == "on" else "do_only"
     model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
                           spatial="off", use_film=(args.cond == "global_cond"), heads=heads,
-                          n_horizons=len(phorizons))
+                          n_horizons=len(phorizons), dt_cap=args.dt_cap)
     # Phase 1 has NO spatial structure by design (D4: "Phase 1 learns the
     # temporal, site-agnostic process") -- spatial is always off in pretrain
     # regardless of --spatial, which governs phase 2 only. This already
@@ -556,12 +724,15 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     phys_params_pooled = D.get_phys_dict(pd.concat([D.load_lake_v3(dd, lk) for lk in lakes
                                                       if D.load_lake_v3(dd, lk) is not None],
                                                      ignore_index=True, sort=False))
-    model, viol_hist, lam_hist = train_pistnn(
-        model, tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
-        args.epochs_p1, LR_PRETRAIN, phase=1, cond_t=cond_t, lambda_mode=args.lam, chla_mode=args.chla,
-        log_prefix=log_prefix, horizons=phorizons)
+    epochs_p1 = args.max_epochs_p1 if args.early_stop else args.epochs_p1
+    model, viol_hist, lam_hist, stop_info = train_pistnn(
+        model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
+        epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t, lambda_mode=args.lam, chla_mode=args.chla,
+        log_prefix=log_prefix, horizons=phorizons,
+        val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience)
     return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
-            "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons}
+            "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
+            "stop_info": stop_info}
 
 
 # ---------------------------------------------------------------------
@@ -615,14 +786,28 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             coords = None
         edge_feats, edge_status, edge_dim = build_edge_feats_for_target(name, df, station_col, stations, coords)
 
-        n_train = int(round(n * 0.9))
-        train_idx = np.arange(0, n_train)
-        test_idx = np.arange(n_train, n)
+        # Chronological split: test_idx is the last 10% (unchanged from
+        # before early stopping). val_idx (early-stop only) is carved from
+        # the tail of the remaining train portion, immediately before
+        # test_idx -- never touches test_idx. --no-early-stop forces
+        # val_frac=0 so train_idx covers the full pre-test range exactly
+        # as it did before this feature existed.
+        eff_val_frac = args.val_frac if args.early_stop else 0.0
+        train_idx, val_idx, test_idx = chronological_split(n, val_frac=eff_val_frac, test_frac=0.1)
+        n_train = int(round(n * 0.9))  # kept for the scaler-fit range below (unchanged: train+val, not test)
         if len(test_idx) < 5:
             print(f"  [finetune] {name}: test split too small ({len(test_idx)}), skipped"); continue
+        if len(train_idx) < 5:
+            print(f"  [finetune] {name}: train split too small after val carve-out "
+                  f"({len(train_idx)}), skipped"); continue
 
+        # Scalers are still fit on the full pre-test 90% (train+val
+        # combined, i.e. `trainval_idx`) -- unaffected by the val
+        # carve-out, unchanged from before early stopping existed, and
+        # never touching test_idx either way.
+        trainval_idx = np.arange(0, n_train)
         X_f = np.nan_to_num(w["X"], nan=0.0)
-        Xtr = X_f[train_idx]; Xte = X_f[test_idx]
+        Xtr = X_f[trainval_idx]; Xte = X_f[test_idx]
         sG = Scaler().fit(Xtr.reshape(-1, Xtr.shape[-1]))
         Xtr_s = sG.transform(Xtr.reshape(-1, Xtr.shape[-1])).reshape(Xtr.shape).astype(np.float32)
         Xte_s = sG.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
@@ -630,8 +815,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
 
         y_do_log = np.log1p(np.clip(w["y_do"], 0, None))
         y_chla_log = np.log1p(np.clip(w["y_chla"], 0, None))
-        sy_do = fit_target_scaler(y_do_log[train_idx], w["m_do"][train_idx])
-        sy_chla = fit_target_scaler(y_chla_log[train_idx], w["m_chla"][train_idx])
+        sy_do = fit_target_scaler(y_do_log[trainval_idx], w["m_do"][trainval_idx])
+        sy_chla = fit_target_scaler(y_chla_log[trainval_idx], w["m_chla"][trainval_idx])
         y_do_log_s = sy_do.transform(y_do_log.reshape(-1, 1)).reshape(y_do_log.shape).astype(np.float32)
         y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
 
@@ -665,7 +850,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         set_seed(args.seed)
         heads = tgt_base["heads"]
         model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=edge_dim,
-                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads)
+                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads, dt_cap=args.dt_cap)
         # Load the pretrained encoder/heads (strict=False: the fine-tune
         # model may add a StationAttentionGated/FiLM module the pretrain
         # model never had -- D4/D5's whole point is that phase 2 starts
@@ -675,7 +860,16 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # the fine-tune model's [7,14] horizon order first (identity when
         # --pretrain-horizons task, the default -- see remap_head_for_finetune).
         pretrain_sd = remap_head_for_finetune(tgt_base["state_dict"], tgt_base["pretrain_horizons"])
-        missing, unexpected = model.load_state_dict(pretrain_sd, strict=False)
+        if getattr(args, "no_transfer", False):
+            # B2 round-3: TRANSFER OFF -- the indispensability arm for the
+            # "transfer" claim. Skip loading phase-1 weights entirely; the
+            # target trains from random init on its own data alone. Phase 1
+            # still runs (cheap relative to the campaign, and keeps the scaler
+            # and descriptor statistics identical so ONLY transfer differs).
+            print(f"  [finetune] {name}: --no-transfer, training from scratch "
+                  f"(phase-1 weights discarded)")
+        else:
+            missing, unexpected = model.load_state_dict(pretrain_sd, strict=False)
         # F1 (D10 follow-up): hard-freeze the gate at 0 for S==1 fine-tune
         # targets (Mendota) -- self-attention across one station is a
         # meaningless extra residual block (B2_ROUND2_FINDINGS.md D5/D10).
@@ -687,11 +881,15 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
 
         train_tensors = sub(train_idx)
         cond_train = cond_t_full[train_idx] if cond_t_full is not None else None
+        val_tensors = sub(val_idx) if len(val_idx) > 0 else None
+        cond_val = cond_t_full[val_idx] if (cond_t_full is not None and len(val_idx) > 0) else None
         phys_params = D.get_phys_dict(df)
-        model, viol_hist, lam_hist = train_pistnn(
+        epochs_p2 = args.max_epochs_p2 if args.early_stop else args.epochs_p2
+        model, viol_hist, lam_hist, stop_info = train_pistnn(
             model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
-            args.epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
-            chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS)
+            epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
+            chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS,
+            val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience)
 
         model.eval()
         test_tensors = sub(test_idx)
@@ -723,7 +921,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                              "R2": round(r2, 4), "RMSE": round(rmse, 4), "MAE": round(mae, 4),
                              "N_test": int(len(yt)), "DOsat_violation_rate": round(final_viol, 4),
                              "edge_status": edge_status, "spatial": args.spatial, "cond": args.cond,
-                             "lambda_mode": args.lam, "chla_mode": args.chla, "missing_mode": args.missing})
+                             "lambda_mode": args.lam, "chla_mode": args.chla, "missing_mode": args.missing,
+                             "p2_early_stop": stop_info["early_stop"],
+                             "p2_stopping_epoch": stop_info["stopping_epoch"],
+                             "p2_best_epoch": stop_info["best_epoch"],
+                             "p2_best_val_loss": stop_info["best_val_loss"]})
                 print(f"    {name} {var} H={H}d: R2={r2:.4f} RMSE={rmse:.4f} N={len(yt)} "
                       f"violation_rate={final_viol:.4f}")
     return rows, window_notes
@@ -740,7 +942,15 @@ def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spatial", choices=["off", "gated"], default="gated")
     ap.add_argument("--cond", choices=["partition", "global", "global_cond"], default="global_cond")
-    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive"], default="adaptive")
+    # "off" = lambda 0, the physics indispensability arm (B2 round-3).
+    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
+    # Transfer indispensability arm: discard phase-1 weights, train each
+    # target from random init on its own data alone.
+    ap.add_argument("--no-transfer", action="store_true")
+    # B3: decouple the staleness cap from the look-back length. Default None
+    # = cap at lookback (14 d), i.e. exactly the pre-B3 behaviour. Raise it
+    # for sparsely sampled targets (Tolo median gap 23 d saturates a 14 d cap).
+    ap.add_argument("--dt-cap", type=float, default=None)
     ap.add_argument("--chla", choices=["on", "off"], default="on")
     ap.add_argument("--missing", choices=["d9", "ffill"], default="d9")
     # B2 round-2 fix 3: window construction mode. "days" (default) is
@@ -759,13 +969,44 @@ def parse_args():
     ap.add_argument("--epochs-p2", type=int, default=100)
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--out-name", default=None)
+    # B2 round-3: v2-inherited batch/LR were mismatched to v3's window counts.
+    # Removing the ~20x padding windows (D9) cut gradient steps ~20x at the
+    # same epoch count -- GA (810 windows) got ONE batch/epoch = 100 steps
+    # total, and losses were still descending at epoch 100. These expose the
+    # knobs so the fix is a flag, not an edit.
+    ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    ap.add_argument("--lr-p1", type=float, default=LR_PRETRAIN)
+    ap.add_argument("--lr-p2", type=float, default=LR_FINETUNE)
+    # Early stopping (methodology fix: epoch count stops being an arbitrary
+    # tuned number). Default ON. --epochs-p1/-p2 above become the ceiling's
+    # fallback ONLY when --no-early-stop is passed (then behavior is EXACTLY
+    # fixed-epoch training, unchanged from before this flag existed);
+    # --max-epochs-p1/-p2 are the ceiling used when early stopping is on.
+    ap.add_argument("--early-stop", dest="early_stop", action="store_true", default=True)
+    ap.add_argument("--no-early-stop", dest="early_stop", action="store_false")
+    ap.add_argument("--patience", type=int, default=20)
+    ap.add_argument("--val-frac", dest="val_frac", type=float, default=0.15)
+    ap.add_argument("--max-epochs-p1", dest="max_epochs_p1", type=int, default=400)
+    ap.add_argument("--max-epochs-p2", dest="max_epochs_p2", type=int, default=400)
     return ap.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    # B2 round-3: rebind the training-scale globals from the CLI so batch size
+    # and learning rates are recorded in the results header like every other
+    # knob. Defaults reproduce the round-2 behaviour exactly.
+    BATCH_SIZE = args.batch_size
+    LR_PRETRAIN = args.lr_p1
+    LR_FINETUNE = args.lr_p2
     if args.smoke:
         args.epochs_p1 = 2; args.epochs_p2 = 2
+        # Cap the early-stopping ceiling too (--smoke's whole point is a
+        # fast sanity run) -- only tightens the default (400), never
+        # loosens an explicit --max-epochs-pN the caller passed.
+        if args.early_stop:
+            args.max_epochs_p1 = min(args.max_epochs_p1, 40)
+            args.max_epochs_p2 = min(args.max_epochs_p2, 40)
         lakes = SMOKE_LAKES_PARTITION if args.cond == "partition" else SMOKE_LAKES
         targets = ["Mendota", "Tolo"]
         out_dir = REPO_ROOT / "results" / "v3_smoke"
@@ -811,9 +1052,28 @@ if __name__ == "__main__":
         f"# date={pd.Timestamp.utcnow().isoformat()}", f"# git_rev={_git_rev()}",
         f"# smoke={args.smoke}", f"# spatial={args.spatial}", f"# cond={args.cond}",
         f"# lambda={args.lam}", f"# chla={args.chla}", f"# missing={args.missing}",
+        f"# no_transfer={args.no_transfer}", f"# dt_cap={args.dt_cap}",
         f"# window={args.window}", f"# pretrain_horizons={args.pretrain_horizons}",
         f"# epochs_p1={args.epochs_p1}", f"# epochs_p2={args.epochs_p2}",
+        f"# batch_size={args.batch_size}", f"# lr_p1={args.lr_p1}", f"# lr_p2={args.lr_p2}",
+        f"# early_stop={args.early_stop}", f"# patience={args.patience}", f"# val_frac={args.val_frac}",
+        f"# max_epochs_p1={args.max_epochs_p1}", f"# max_epochs_p2={args.max_epochs_p2}",
     ]
+    # Phase-1 stopping epoch(s) -- one line for the global/global_cond arm,
+    # one per bucket for the partition arm (each bucket is its own
+    # _pretrain_group call with its own early-stopping run).
+    if args.cond == "partition":
+        for bn, tgt_base in (bucket_lib or {}).items():
+            si = tgt_base["stop_info"]
+            header.append(f"# p1_stop_bucket_{bn}: stopping_epoch={si['stopping_epoch']} "
+                           f"best_epoch={si['best_epoch']} best_val_loss={si['best_val_loss']}")
+    elif base is not None:
+        si = base["stop_info"]
+        header.append(f"# p1_stop: stopping_epoch={si['stopping_epoch']} "
+                       f"best_epoch={si['best_epoch']} best_val_loss={si['best_val_loss']}")
+    # p2_stopping_epoch/p2_best_epoch/p2_best_val_loss/p2_early_stop are
+    # recorded per-row in the CSV body (finetune_and_evaluate) since each
+    # target fine-tunes independently.
     # B2 round-2 fix 3: per-target obs-tolerance, recorded in the header
     # ("record the tolerance used per target in the results header").
     for note in window_notes:
