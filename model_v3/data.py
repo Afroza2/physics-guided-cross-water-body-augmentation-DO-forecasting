@@ -96,6 +96,14 @@ SOURCE_LAKES = sorted({lk for lks in BUCKETS.values() for lk in lks})
 # CSV; nothing excluded.
 GA_EXCLUDE_STATIONS = set()
 
+# B3 fix B1: the PGSTNN authors' DIRECTED river graph for the 24 GA stations.
+# Read-only asset in the Mac tree. 24x24, only 29 finite cells (the real
+# channel links), each present in ONE direction only -- that one-way pattern
+# is the upstream/downstream signal. Values are along-channel metres.
+# Used in build_edge_features_ga; if unreadable, GA falls back to the old
+# path and warns loudly that its direction channel is dead.
+PGSTNN_LINK_MTX_XLSX = Path("./raw/PGSTNNcode&data/link_mtx_phy.xlsx")
+
 OHIO_CHAINS = [
     {"03098600", "03099500"},                      # Mahoning
     {"03219500", "03220510", "03228039"},           # Scioto
@@ -1081,17 +1089,69 @@ def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None)
     base = build_edge_features_haversine(stations, coords)  # [S,S,2]: haversine/100, self-loop
     dist_km = base[:, :, 0].copy() * 100.0  # start from haversine km, overwrite covered pairs below
     direction = np.zeros((S, S), dtype=np.float32)
-    for i, si in enumerate(stations):
-        for j, sj in enumerate(stations):
-            if si in covered and sj in covered:
-                dist_km[i, j] = float(fp_idx.loc[si, sj])
-                adj_val = float(adj_idx.loc[si, sj])
-                adj_val_rev = float(adj_idx.loc[sj, si])
-                if adj_val > adj_val_rev:
-                    direction[i, j] = 1.0
-                elif adj_val < adj_val_rev:
-                    direction[i, j] = -1.0
-            # else: leave dist_km as haversine fallback, direction=0 (unknown)
+    connected = np.zeros((S, S), dtype=np.float32)
 
-    edge = np.stack([dist_km / 100.0, base[:, :, 0], direction, base[:, :, 1]], axis=-1).astype(np.float32)
+    # ------------------------------------------------------------------
+    # B3 fix B1 (2026-08-21): REAL flow direction.
+    #
+    # The old code derived direction by comparing adj[i,j] with adj[j,i],
+    # but GA_adjacency_trueHydroseq_24km_joined.xlsx is SYMMETRIC BINARY
+    # (0 asymmetric cells, 73.5 % ones) -- a "within 24 km of each other"
+    # proximity mask, not a directed hydroseq. The comparison could never
+    # fire, so `direction` was IDENTICALLY ZERO: GA carried no flow
+    # information at all, and every spatial ablation ran on a dead channel.
+    #
+    # The PGSTNN authors' own link_mtx_phy.xlsx is the real directed river
+    # graph. Verified 2026-08-21: 24x24 covering ALL 24 stations (ids match
+    # the panel roster exactly), only 29 finite cells -- the 29 genuine
+    # channel links -- and every one is one-way (where i->j has a value,
+    # j->i is blank; `pairs finite BOTH ways: 0`). That one-way pattern IS
+    # the direction signal, and the value is along-channel distance in
+    # metres.
+    #
+    # Channels emitted: distance (km/100), connected (1 on a real channel
+    # link), direction (+1 downstream / -1 upstream / 0 unlinked),
+    # self-loop. This replaces the old layout whose channel 1 was a second
+    # copy of distance and whose channel 2 was all zeros.
+    # ------------------------------------------------------------------
+    link_used = False
+    try:
+        link = pd.read_excel(PGSTNN_LINK_MTX_XLSX, index_col=0)
+        link.index = [str(i) for i in link.index]
+        link.columns = [str(c) for c in link.columns]
+        link_ids = set(link.index) & set(link.columns)
+        if station_set <= link_ids:
+            n_links = 0
+            for i, si in enumerate(stations):
+                for j, sj in enumerate(stations):
+                    if i == j:
+                        continue
+                    v_ij = link.loc[si, sj] if sj in link.columns else np.nan
+                    v_ji = link.loc[sj, si] if si in link.columns else np.nan
+                    fwd, rev = np.isfinite(v_ij), np.isfinite(v_ji)
+                    if fwd or rev:
+                        connected[i, j] = 1.0
+                        # metres -> km
+                        dist_km[i, j] = float(v_ij if fwd else v_ji) / 1000.0
+                        direction[i, j] = 1.0 if fwd else -1.0
+                        n_links += 1
+            link_used = True
+            status = "directed"
+            print(f"  [GA edges] PGSTNN link_mtx_phy.xlsx: {n_links} directed pair-entries "
+                  f"over {len(stations)} stations (real channel links, one-way each)")
+    except Exception as e:
+        warnings.warn(f"PGSTNN link matrix unusable ({e}); GA direction stays 0.")
+
+    if not link_used:
+        # Legacy path (kept so the failure is visible, not silent): flow-path
+        # distances where covered, direction from the symmetric adjacency ->
+        # always 0. Warn loudly, because this is the dead-channel case.
+        for i, si in enumerate(stations):
+            for j, sj in enumerate(stations):
+                if si in covered and sj in covered:
+                    dist_km[i, j] = float(fp_idx.loc[si, sj])
+        warnings.warn("GA direction channel is ALL ZERO (symmetric adjacency asset). "
+                      "Spatial results on GA are not a fair test of flow routing.")
+
+    edge = np.stack([dist_km / 100.0, connected, direction, base[:, :, 1]], axis=-1).astype(np.float32)
     return edge, status
