@@ -457,7 +457,7 @@ def compute_physics_terms(do_hat_raw, do_last_obs_raw, do_last_mask, chla_for_ph
 def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs, lr, phase,
                   cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None,
                   val_batch=None, val_cond_t=None, early_stop=True, patience=20,
-                  spatial_lr=None):
+                  spatial_lr=None, min_epochs=0, val_smooth=0.0, conv_tol=0.0, conv_window=5):
     """`epochs` is the CEILING when early_stop is on (max-epochs-pN) and the
     EXACT fixed epoch count when early_stop is off (epochs-pN) -- the
     caller picks which one to pass. Early stopping requires val_batch (a
@@ -499,6 +499,25 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     do_early_stop = bool(early_stop) and val_batch is not None and val_batch[0].shape[0] > 0
     best_val = float("inf"); best_state = None; best_epoch = None; epochs_since_improve = 0
     stopping_epoch = epochs
+    # Noise-floor fix (2026-08-25): (a) min-epoch floor -- do not capture
+    # best_state or count patience until epoch >= min_epochs, so a lucky low
+    # val at epoch 3-13 on a noisy single-station val set cannot win and
+    # freeze undertrained weights. (b) val_smooth>0 -> compare an EMA of
+    # val_loss (momentum=val_smooth) instead of the raw per-epoch value.
+    # Defaults (min_epochs=0, val_smooth=0.0) reproduce prior runs EXACTLY.
+    val_ema = None
+    # (c) DATA-DERIVED convergence floor (2026-08-25): on degenerate targets
+    # (Mendota S=1) the val signal is pure noise (no trend), so it bottoms at a
+    # lucky early epoch while TRAIN loss is still dropping. No val criterion can
+    # fix that. Instead: do not accept a val-best until the TARGET'S OWN train
+    # loss has plateaued -- floor epoch is chosen by the data, not a constant
+    # (honors "no tunable epoch number"). conv_tol<=0 -> disabled (old behaviour:
+    # converged from the start, floor never blocks). Otherwise train has
+    # "converged" the first epoch where the smoothed-train relative improvement
+    # over the last conv_window epochs falls below conv_tol.
+    train_hist = []
+    conv_reached = not (conv_tol > 0.0)
+    conv_floor_epoch = None
 
     lam_fd, lam_sat = L.LAMBDA_ADAPTIVE_INIT, L.LAMBDA_ADAPTIVE_INIT
     # B2 round-2 fix 1 (root cause 1): running RMS-of-residual normalizers,
@@ -621,16 +640,39 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
         lambda_history.append((lam_fd_use, lam_sat_use))
         rms_fd_log = rms_ema_fd if rms_ema_fd is not None else float("nan")
         rms_sat_log = rms_ema_sat if rms_ema_sat is not None else float("nan")
+        # (c) DATA-DERIVED convergence floor: mark train "converged" the first
+        # epoch its own smoothed relative improvement over the last conv_window
+        # epochs drops below conv_tol. The floor EPOCH is chosen by the data.
+        tr_loss = ep_loss / max(nb, 1)
+        train_hist.append(tr_loss)
+        if (not conv_reached) and len(train_hist) > conv_window:
+            prev = train_hist[-conv_window - 1]
+            rel = (prev - tr_loss) / (abs(prev) + 1e-8)
+            if rel < conv_tol:
+                conv_reached = True; conv_floor_epoch = epoch
         val_str = ""
         if do_early_stop:
             val_loss = _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t)
-            improved = val_loss < best_val - 1e-6
-            if improved:
-                best_val = val_loss; best_epoch = epoch; epochs_since_improve = 0
-                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            # (b) smoothed criterion: raw val_loss when val_smooth<=0 (exact old
+            # behaviour), else an EMA so one lucky-low epoch cannot become best.
+            if val_smooth > 0.0:
+                val_ema = val_loss if val_ema is None else val_smooth * val_ema + (1.0 - val_smooth) * val_loss
+                crit = val_ema
             else:
-                epochs_since_improve += 1
-            val_str = f"  val_loss={val_loss:.4f}  best_val={best_val:.4f}  patience={epochs_since_improve}/{patience}"
+                crit = val_loss
+            # Floor = below the fixed min_epochs OR before train has converged:
+            # never capture best_state / never count patience. Both default-off.
+            if epoch < min_epochs or not conv_reached:
+                tag = f"min {epoch+1}/{min_epochs}" if epoch < min_epochs else "train-not-converged"
+                val_str = (f"  val_loss={val_loss:.4f}  crit={crit:.4f}  [floor: {tag}]")
+            else:
+                improved = crit < best_val - 1e-6
+                if improved:
+                    best_val = crit; best_epoch = epoch; epochs_since_improve = 0
+                    best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                else:
+                    epochs_since_improve += 1
+                val_str = f"  val_loss={val_loss:.4f}  best_val={best_val:.4f}  patience={epochs_since_improve}/{patience}"
 
         print(f"    {log_prefix}[phase {phase}] epoch {epoch+1}/{epochs}  loss={ep_loss/max(nb,1):.4f}  "
               f"lambda_fd={lam_fd_use:.5f}  lambda_sat={lam_sat_use:.5f}  "
@@ -979,7 +1021,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
             chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS,
             val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
-            spatial_lr=args.spatial_lr)
+            spatial_lr=args.spatial_lr, min_epochs=args.min_epochs, val_smooth=args.val_smooth,
+            conv_tol=args.conv_tol, conv_window=args.conv_window)
 
         model.eval()
         test_tensors = sub(test_idx)
@@ -1030,7 +1073,7 @@ def _git_rev():
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree"], default="gated")
+    ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree", "phys"], default="gated")
     ap.add_argument("--cond", choices=["partition", "global", "global_cond"], default="global_cond")
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
     ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
@@ -1082,6 +1125,19 @@ def parse_args():
     ap.add_argument("--early-stop", dest="early_stop", action="store_true", default=True)
     ap.add_argument("--no-early-stop", dest="early_stop", action="store_false")
     ap.add_argument("--patience", type=int, default=20)
+    # Noise-floor fix (2026-08-25), phase-2 fine-tune only. Defaults reproduce
+    # prior runs exactly (floor off, raw val criterion).
+    ap.add_argument("--min-epochs", dest="min_epochs", type=int, default=0,
+                    help="phase-2: no best_state capture / patience until epoch>=this")
+    ap.add_argument("--val-smooth", dest="val_smooth", type=float, default=0.0,
+                    help="phase-2: EMA momentum for the val criterion (0=raw, e.g. 0.7)")
+    # Data-derived convergence floor (phase-2). conv-tol=0 -> disabled (exact old
+    # behaviour). >0 -> no val-best accepted until the target's own train loss
+    # plateaus (relative improvement over conv-window epochs < conv-tol).
+    ap.add_argument("--conv-tol", dest="conv_tol", type=float, default=0.0,
+                    help="phase-2: train-plateau tol; val-best blocked until train rel-improve<this")
+    ap.add_argument("--conv-window", dest="conv_window", type=int, default=5,
+                    help="phase-2: epochs window for the train-convergence test")
     ap.add_argument("--val-frac", dest="val_frac", type=float, default=0.15)
     ap.add_argument("--max-epochs-p1", dest="max_epochs_p1", type=int, default=400)
     ap.add_argument("--max-epochs-p2", dest="max_epochs_p2", type=int, default=400)

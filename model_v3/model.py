@@ -321,6 +321,79 @@ class DirectedFlowPropagation(nn.Module):
         return h_new, w
 
 
+class PhysAdvectiveDiffusion(nn.Module):
+    """S1 `--spatial phys`: PARAMETER-FREE, physics-defined directed propagation
+    (physics-as-geometry). Zero nn.Parameter, zero hardcoded constants -- the
+    mixing weights and per-node strength are set by the water body's PHYSICS
+    (flow direction, discharge, distance), normalized by a data-derived scale.
+
+    Per node i, directed-upstream neighbors j:
+      river (edge_dim>=4, discharge present):
+        raw_ij = connected_ij * (dir_ij==+1) * Q_j / (dist_ij + eps)   # advective flux
+      estuary (edge_dim==3, no direction/discharge):
+        raw_ij = connected_ij / (dist_ij + eps)                        # diffusive, symmetric
+      lake / S==1: no neighbors -> raw=0 -> identity
+      w_ij  = raw_ij / sum_j raw_ij                 (row-normalize; zero rows -> 0)
+      g_i   = tanh( flux_i / (kappa + eps) ),  flux_i = sum_j raw_ij,
+              kappa = median over nodes-with-neighbors of flux (DATA-DERIVED, per
+              forward -- Peclet-like strength; NOT learned, NOT hardcoded)
+      h'_i  = h_i + g_i * sum_j w_ij * (h_j - h_i)   (difference form: mass-conserving,
+              self-limiting, EXACT identity at S==1 since no j!=i)
+
+    Q_j (upstream discharge) is read from the model input X[:, j, -1, disch_idx]
+    (last lookback step) and passed in via forward's `discharge` arg. Rivers only;
+    lakes/estuary have no discharge -> distance-only (graceful, same pattern as
+    discharge_m3s elsewhere). No learnable parameter -> nothing for phase-1's absent
+    spatial gradient to starve, and no optimizer-path confound (unlike `flow`).
+    """
+
+    def __init__(self, d_model=D_MODEL, edge_dim=2, body_type=None, disch_idx=5):
+        super().__init__()
+        self.d_model = d_model
+        self.body_type = body_type
+        self.edge_dim = edge_dim
+        self.disch_idx = disch_idx
+        self.use_direction = (body_type == "river") and edge_dim >= 4
+        self.eps = 1e-8
+
+    def forward(self, h, edge_feats, station_mask=None, discharge=None):
+        B, S, D = h.shape
+        dist = edge_feats[:, :, 0]                                   # [S,S] haversine/100
+        base = 1.0 / (dist + self.eps)
+        eye = torch.eye(S, device=h.device, dtype=h.dtype)
+        base = base * (1.0 - eye)                                    # drop self (added via residual)
+        if self.use_direction:
+            conn = (edge_feats[:, :, 1] > 0).to(h.dtype)
+            direction = (edge_feats[:, :, 2] > 0).to(h.dtype)        # j upstream of i
+            adj = conn * direction                                   # [S,S] directed
+        elif self.edge_dim >= 3:                                     # estuary: connectivity, symmetric
+            adj = (edge_feats[:, :, 1] > 0).to(h.dtype)
+        else:                                                        # lake / distance-only
+            adj = torch.ones_like(base) * (1.0 - eye)
+        raw = base * adj                                             # [S,S]
+        # discharge weighting (river): scale each edge by upstream discharge Q_j
+        if self.use_direction and discharge is not None:
+            Q = discharge.clamp(min=0.0)                            # [B,S], Q_j per station
+            raw = raw.unsqueeze(0) * Q[:, None, :]                  # [B,S,S], weight col j by Q_j
+        else:
+            raw = raw.unsqueeze(0).expand(B, S, S)                  # [B,S,S]
+        if station_mask is not None:
+            raw = raw * station_mask[:, None, :].to(raw.dtype)     # mask absent neighbors
+        flux = raw.sum(dim=-1)                                       # [B,S]  per-node total inflow weight
+        w = torch.where(flux.unsqueeze(-1) > 0, raw / flux.clamp(min=self.eps).unsqueeze(-1),
+                        torch.zeros_like(raw))                       # row-normalized [B,S,S]
+        # data-derived Peclet-like strength: normalize flux by its median over
+        # nodes that actually have neighbors (per forward; no learned/hardcoded scale)
+        with torch.no_grad():
+            pos = flux[flux > 0]
+            kappa = pos.median() if pos.numel() > 0 else torch.tensor(1.0, device=h.device, dtype=h.dtype)
+        g = torch.tanh(flux / (kappa + self.eps)).unsqueeze(-1)     # [B,S,1] in (0,1); 0 where no neighbors
+        agg = torch.matmul(w, h) - flux.gt(0).to(h.dtype).unsqueeze(-1) * h  # sum_j w_ij (h_j) - h_i where mixing
+        # difference form: sum_j w_ij (h_j - h_i) = (sum_j w_ij h_j) - h_i  (rows sum to 1 where flux>0)
+        h_new = h + g * agg
+        return h_new, w
+
+
 class FiLMConditioning(nn.Module):
     """D8: static per-site conditioning vector -> per-site (scale, shift)
     applied to the encoder output h. scale = 1 + tanh(Ws), shift = Wb, both
@@ -385,7 +458,7 @@ class PISTNN_ST_v3(nn.Module):
                  lookback=LOOKBACK_DEFAULT, spatial="gated", use_film=False, heads="dual",
                  dt_cap=None, body_type=None, spatial_gate_init=0.0):
         super().__init__()
-        assert spatial in ("off", "gated", "flow", "flowfree")
+        assert spatial in ("off", "gated", "flow", "flowfree", "phys")
         assert heads in ("dual", "do_only")
         self.spatial = spatial
         self.body_type = body_type
@@ -405,6 +478,8 @@ class PISTNN_ST_v3(nn.Module):
         elif spatial == "flowfree":
             self.attn = DirectedFlowPropagation(d_model, edge_dim, body_type=body_type,
                                                 gate_init=spatial_gate_init)
+        elif spatial == "phys":
+            self.attn = PhysAdvectiveDiffusion(d_model, edge_dim, body_type=body_type)
         else:  # "off"
             self.attn = None
         self.film = FiLMConditioning(cond_dim, d_model) if use_film else None
@@ -421,7 +496,13 @@ class PISTNN_ST_v3(nn.Module):
 
         attn = None
         if self.attn is not None:
-            h, attn = self.attn(h, edge_feats, station_mask)
+            if self.spatial == "phys":
+                # physics operator reads upstream discharge from the last lookback
+                # step (channel disch_idx of X); rivers only, else graceful (Q absent).
+                disch = X[:, :, -1, self.attn.disch_idx]        # [B,S]
+                h, attn = self.attn(h, edge_feats, station_mask, discharge=disch)
+            else:
+                h, attn = self.attn(h, edge_feats, station_mask)
 
         if self.film is not None:
             if cond_vec is None:
@@ -430,7 +511,7 @@ class PISTNN_ST_v3(nn.Module):
 
         do_hat = self.do_head(h)
         chla_hat = self.chla_head(h) if self.chla_head is not None else None
-        gate_val = float(self.attn.gate.item()) if self.attn is not None else 0.0
+        gate_val = float(self.attn.gate.item()) if (self.attn is not None and hasattr(self.attn, "gate")) else 0.0
         return do_hat, chla_hat, attn, gate_val
 
     def set_gate_frozen(self, frozen):
@@ -458,8 +539,8 @@ class PISTNN_ST_v3(nn.Module):
         is the only thing that ever writes to attn.gate after construction.
         No-op if spatial="off" (self.attn is None).
         """
-        if self.attn is None:
-            return
+        if self.attn is None or not hasattr(self.attn, "gate"):
+            return  # no-op for "off" and for parameter-free "phys" (no gate)
         with torch.no_grad():
             if frozen:
                 self.attn.gate.zero_()
