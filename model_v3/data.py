@@ -45,9 +45,12 @@ from numpy.lib.stride_tricks import sliding_window_view
 LOOKBACK = 14
 HORIZONS = [7, 14]
 
-# Dynamic per-timestep channels. discharge_m3s is all-NaN (mask 0 always)
-# for every target except Ohio -- that is the intended "graceful
-# degradation" behavior under D9, not a bug.
+# Dynamic per-timestep channels. discharge_m3s is present for BOTH river
+# targets -- verified against the v3 panel 2026-08-24: GA mask_frac 0.875
+# (17,572 real obs), Ohio 0.751 (18,336). It is all-NaN (mask 0) for the
+# source lakes and for Tolo/Mendota, which carry no discharge -- that is the
+# intended "graceful degradation" behavior under D9, not a bug. (Corrects an
+# earlier comment that wrongly said "all-NaN except Ohio".)
 # B3 (2026-08-21): par/phyco/fdom/chla_rfu added as INPUTS ONLY -- never
 # targets (target_channels stays ("do","chla_ugl"), so chla_rfu's
 # instrument-relative scale never contaminates a label). Rationale: Mendota's

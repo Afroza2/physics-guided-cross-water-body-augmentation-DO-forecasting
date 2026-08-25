@@ -186,6 +186,141 @@ class StationAttentionGated(nn.Module):
         return h_new, attn
 
 
+class DirectedFlowMixing(nn.Module):
+    """S1 `--spatial flow` (NEXT_STEPS 2026-08-24 B): scalar-parameterized
+    directed mixing over the river graph. ~4 learnable scalars (vs the 66,453
+    dead params of StationAttentionGated), so it can actually fine-tune from the
+    ~620 target windows where the attention block got zero pretraining gradient.
+
+        logit_ij = -alpha*dist_ij + beta*dir_ij + gamma*(h_i . h_j)/sqrt(d)
+        w        = softmax_j(logit)              (masked to connected u self for river)
+        h'_i     = h_i + g * sum_j w_ij * h_j
+
+    Scalars: alpha (softplus, init ~0.1 -> distance-decay prior), beta (direction,
+    init 0), gamma (content, init 0), gate g (init 0). Scalar-only; a shared value
+    projection V is a documented follow-up if this underfits.
+
+    body_type-aware: 'river' uses the direction channel and restricts mixing to
+    real channel links (connected==1) plus self; 'estuary' drops the direction
+    term (tidal flow reverses) and mixes distance-weighted over all stations;
+    otherwise distance-only. Channel indices come from edge_dim/body_type; an
+    absent channel's term is skipped.
+
+    Edge channel layout (river, edge_dim=4): dist(0), connected(1), direction(2),
+    self-loop(3). estuary (edge_dim=3): dist(0), self-loop(1), transect(2) -- no
+    direction/connected. lake (edge_dim=2): dist(0), self-loop(1).
+
+    g=0 at init -> EXACT identity for any S (tests_smoke checks this), same
+    zero-init-gate property as StationAttentionGated; exposes self.gate so
+    set_gate_frozen / gate reporting work unchanged.
+    """
+
+    def __init__(self, d_model=D_MODEL, edge_dim=2, body_type=None, gate_init=0.0):
+        super().__init__()
+        self.d_model = d_model
+        self.body_type = body_type
+        self.use_direction = (body_type == "river") and edge_dim >= 4
+        self.use_connectivity = (body_type == "river") and edge_dim >= 4
+        self.dist_idx = 0                       # channel 0 is always distance
+        self.dir_idx = 2 if self.use_direction else None
+        self.conn_idx = 1 if self.use_connectivity else None
+
+        self.alpha_raw = nn.Parameter(torch.tensor(_SOFTPLUS_INV_0_1))  # softplus->~0.1
+        self.beta = nn.Parameter(torch.tensor(0.0))
+        self.gamma = nn.Parameter(torch.tensor(0.0))
+        # gate_init=0.0 -> identity at init (default, preserves smoke tests).
+        # S1 escalation: gate_init>0 makes the block active from the first
+        # fine-tune step so the gate/scalars actually receive gradient (the
+        # zero-init gate otherwise never escapes 0 under the single-station
+        # pretraining regime). S=1 targets still get the gate frozen to 0 by
+        # set_gate_frozen, so warm-start only affects S>1 (GA/Ohio/Tolo).
+        self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+
+    def forward(self, h, edge_feats, station_mask=None):
+        B, S, D = h.shape
+        dist = edge_feats[:, :, self.dist_idx]                     # [S,S]
+        alpha = F.softplus(self.alpha_raw)
+        logit = (-alpha * dist).unsqueeze(0).expand(B, S, S).clone()  # [B,S,S]
+
+        if self.dir_idx is not None:
+            logit = logit + self.beta * edge_feats[:, :, self.dir_idx].unsqueeze(0)
+
+        # content term (h_i . h_j)/sqrt(d)
+        content = torch.matmul(h, h.transpose(1, 2)) / math.sqrt(D)   # [B,S,S]
+        logit = logit + self.gamma * content
+
+        # river: mix only along real channel links (connected==1) plus self.
+        if self.conn_idx is not None:
+            conn = edge_feats[:, :, self.conn_idx]                    # [S,S]
+            eye = torch.eye(S, device=h.device, dtype=conn.dtype)
+            allowed = ((conn + eye) > 0).unsqueeze(0)                 # [1,S,S]
+            logit = logit.masked_fill(~allowed, float("-inf"))
+
+        if station_mask is not None:
+            key_valid = station_mask[:, None, :]                      # [B,1,S]
+            logit = logit.masked_fill(~key_valid, float("-inf"))
+
+        w = torch.softmax(logit, dim=-1)
+        w = torch.nan_to_num(w, nan=0.0)                             # all -inf row -> 0
+        agg = torch.matmul(w, h)                                     # [B,S,D]
+        h_new = h + self.gate * agg
+        return h_new, w
+
+
+class DirectedFlowPropagation(nn.Module):
+    """S1 `--spatial flowfree` (pinn-gnn / L1 spirit): a FIXED (non-learned)
+    directed graph operator with only a learned output gate -- ~1 param. The
+    graph structure does the work, so there is nothing for phase-1's absent
+    spatial gradient to starve.
+
+        w_ij = connected_ij * (dir_ij == +1)     (upstream -> downstream)
+        w    = row-normalize(w)                   (rows summing to 0 stay 0)
+        h'_i = h_i + g * sum_j w_ij * h_j         (g init 0 -> identity at init)
+
+    body_type: 'river' uses the directed (+1) adjacency; 'estuary'/no-direction
+    uses symmetric connectivity if present, else a distance kernel; lake/S=1 ->
+    identity. Only learnable parameter is self.gate (so set_gate_frozen / gate
+    reporting / identity-at-init all work).
+    """
+
+    def __init__(self, d_model=D_MODEL, edge_dim=2, body_type=None, gate_init=0.0):
+        super().__init__()
+        self.d_model = d_model
+        self.body_type = body_type
+        self.edge_dim = edge_dim
+        self.has_direction = (body_type == "river") and edge_dim >= 4
+        # gate_init: see DirectedFlowMixing (0.0 identity default; >0 warm-start).
+        self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+
+    def _fixed_weights(self, edge_feats, S, device):
+        # Build a non-learned [S,S] aggregation matrix from the edge tensor.
+        if self.has_direction:
+            conn = edge_feats[:, :, 1]
+            direction = edge_feats[:, :, 2]
+            w = (conn > 0).to(edge_feats.dtype) * (direction > 0).to(edge_feats.dtype)
+        elif self.edge_dim >= 4:  # connectivity present but not directional
+            w = (edge_feats[:, :, 1] > 0).to(edge_feats.dtype)
+        else:
+            # distance kernel: exp(-dist), zero self (self added back via residual)
+            dist = edge_feats[:, :, 0]
+            w = torch.exp(-dist)
+            w = w - torch.diag(torch.diagonal(w))
+        row = w.sum(dim=-1, keepdim=True)
+        w = torch.where(row > 0, w / row.clamp(min=1e-8), torch.zeros_like(w))
+        return w  # [S,S]
+
+    def forward(self, h, edge_feats, station_mask=None):
+        B, S, D = h.shape
+        w = self._fixed_weights(edge_feats, S, h.device).unsqueeze(0)   # [1,S,S]
+        if station_mask is not None:
+            w = w * station_mask[:, None, :].to(w.dtype)
+            row = w.sum(dim=-1, keepdim=True)
+            w = torch.where(row > 0, w / row.clamp(min=1e-8), torch.zeros_like(w))
+        agg = torch.matmul(w.expand(B, S, S), h)                        # [B,S,D]
+        h_new = h + self.gate * agg
+        return h_new, w
+
+
 class FiLMConditioning(nn.Module):
     """D8: static per-site conditioning vector -> per-site (scale, shift)
     applied to the encoder output h. scale = 1 + tanh(Ws), shift = Wb, both
@@ -230,8 +365,16 @@ class PISTNN_ST_v3(nn.Module):
             cond_vec=None) ->
         (do_hat [B,S,H], chla_hat [B,S,H] or None, attn or None, gate:float)
 
-    spatial: "off" | "gated" -- "off" skips StationAttentionGated entirely
-      (temporal encoder output goes straight to FiLM/heads); "gated" is D5.
+    spatial: "off" | "gated" | "flow" | "flowfree" -- "off" skips the spatial
+      block entirely (temporal encoder output goes straight to FiLM/heads);
+      "gated" is D5 StationAttentionGated; "flow" is DirectedFlowMixing (S1,
+      scalar directed mixing); "flowfree" is DirectedFlowPropagation (S1, fixed
+      directed graph operator + learned gate). All four expose self.attn (None
+      for "off") with a zero-init `gate`, so set_gate_frozen and identity-at-init
+      hold uniformly.
+    body_type: "lake" | "river" | "estuary" | None -- passed to the flow/flowfree
+      modules so they use the direction/connectivity channels only where they
+      exist (river) and drop direction for estuary (tidal). Ignored by off/gated.
     use_film: bool -- whether FiLMConditioning is present (cond_vec must be
       supplied at forward time if True).
     heads: "dual" | "do_only" (chla_head is None).
@@ -240,11 +383,12 @@ class PISTNN_ST_v3(nn.Module):
     def __init__(self, n_dyn_channels, cond_dim=8, hidden=HIDDEN_DIM, d_model=D_MODEL,
                  n_heads=N_HEADS, edge_dim=2, edge_hidden=EDGE_HIDDEN, n_horizons=N_HORIZONS,
                  lookback=LOOKBACK_DEFAULT, spatial="gated", use_film=False, heads="dual",
-                 dt_cap=None):
+                 dt_cap=None, body_type=None, spatial_gate_init=0.0):
         super().__init__()
-        assert spatial in ("off", "gated")
+        assert spatial in ("off", "gated", "flow", "flowfree")
         assert heads in ("dual", "do_only")
         self.spatial = spatial
+        self.body_type = body_type
         self.use_film = use_film
         self.heads = heads
         self.n_dyn_channels = n_dyn_channels
@@ -253,7 +397,16 @@ class PISTNN_ST_v3(nn.Module):
         self.decay = DecayInput(n_dyn_channels, lookback, dt_cap=dt_cap)
         d_in = 3 * n_dyn_channels + 2  # +2 for day_sin, day_cos
         self.encoder = TemporalEncoder(d_in, hidden)
-        self.attn = StationAttentionGated(d_model, n_heads, edge_dim, edge_hidden) if spatial == "gated" else None
+        if spatial == "gated":
+            self.attn = StationAttentionGated(d_model, n_heads, edge_dim, edge_hidden)
+        elif spatial == "flow":
+            self.attn = DirectedFlowMixing(d_model, edge_dim, body_type=body_type,
+                                           gate_init=spatial_gate_init)
+        elif spatial == "flowfree":
+            self.attn = DirectedFlowPropagation(d_model, edge_dim, body_type=body_type,
+                                                gate_init=spatial_gate_init)
+        else:  # "off"
+            self.attn = None
         self.film = FiLMConditioning(cond_dim, d_model) if use_film else None
         self.do_head = nn.Linear(d_model, n_horizons)
         self.chla_head = nn.Linear(d_model, n_horizons) if heads == "dual" else None

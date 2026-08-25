@@ -456,7 +456,8 @@ def compute_physics_terms(do_hat_raw, do_last_obs_raw, do_last_mask, chla_for_ph
 # ---------------------------------------------------------------------
 def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs, lr, phase,
                   cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None,
-                  val_batch=None, val_cond_t=None, early_stop=True, patience=20):
+                  val_batch=None, val_cond_t=None, early_stop=True, patience=20,
+                  spatial_lr=None):
     """`epochs` is the CEILING when early_stop is on (max-epochs-pN) and the
     EXACT fixed epoch count when early_stop is off (epochs-pN) -- the
     caller picks which one to pass. Early stopping requires val_batch (a
@@ -475,7 +476,19 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask) = batch
     n = X.shape[0]
     model = model.to(DEVICE).float(); model.train()
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+    # S1 escalation: give the (few) spatial params their own, larger LR so they
+    # actually move during the short fine-tune. Default (spatial_lr=None) -> one
+    # group at `lr`, byte-identical to before. Phase-1 has model.attn=None, so
+    # this branch never fires there regardless.
+    if spatial_lr is not None and getattr(model, "attn", None) is not None:
+        sp_ids = {id(p) for p in model.attn.parameters()}
+        sp_params = [p for p in model.parameters() if id(p) in sp_ids]
+        other_params = [p for p in model.parameters() if id(p) not in sp_ids]
+        opt = torch.optim.Adam(
+            [{"params": other_params, "lr": lr},
+             {"params": sp_params, "lr": spatial_lr}], weight_decay=1e-4)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     k_a_module = L.ReaerationRate().to(DEVICE)
     opt_ka = torch.optim.Adam(k_a_module.parameters(), lr=lr)
     edge_feats_t = edge_feats_t.to(DEVICE)
@@ -924,7 +937,9 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         set_seed(args.seed)
         heads = tgt_base["heads"]
         model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=edge_dim,
-                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads, dt_cap=args.dt_cap)
+                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads, dt_cap=args.dt_cap,
+                              body_type=resolve_body_type(name, stations, desc_df),
+                              spatial_gate_init=args.spatial_gate_init)
         # Load the pretrained encoder/heads (strict=False: the fine-tune
         # model may add a StationAttentionGated/FiLM module the pretrain
         # model never had -- D4/D5's whole point is that phase 2 starts
@@ -963,7 +978,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
             epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
             chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS,
-            val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience)
+            val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
+            spatial_lr=args.spatial_lr)
 
         model.eval()
         test_tensors = sub(test_idx)
@@ -1014,7 +1030,7 @@ def _git_rev():
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spatial", choices=["off", "gated"], default="gated")
+    ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree"], default="gated")
     ap.add_argument("--cond", choices=["partition", "global", "global_cond"], default="global_cond")
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
     ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
@@ -1043,6 +1059,13 @@ def parse_args():
     ap.add_argument("--epochs-p2", type=int, default=100)
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--out-name", default=None)
+    # S1 escalation (2026-08-24): make the spatial block actually learn instead of
+    # sitting inert at the zero-init gate. --spatial-gate-init > 0 warm-starts the
+    # gate so the block is active from the first fine-tune step (S=1 targets still
+    # freeze it to 0); --spatial-lr sets a dedicated (larger) LR for the few
+    # spatial params. Defaults (0.0 / None) reproduce the un-escalated behavior.
+    ap.add_argument("--spatial-gate-init", dest="spatial_gate_init", type=float, default=0.0)
+    ap.add_argument("--spatial-lr", dest="spatial_lr", type=float, default=None)
     # B2 round-3: v2-inherited batch/LR were mismatched to v3's window counts.
     # Removing the ~20x padding windows (D9) cut gradient steps ~20x at the
     # same epoch count -- GA (810 windows) got ONE batch/epoch = 100 steps
