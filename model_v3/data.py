@@ -96,13 +96,23 @@ SOURCE_LAKES = sorted({lk for lks in BUCKETS.values() for lk in lks})
 # CSV; nothing excluded.
 GA_EXCLUDE_STATIONS = set()
 
-# B3 fix B1: the PGSTNN authors' DIRECTED river graph for the 24 GA stations.
-# Read-only asset in the Mac tree. 24x24, only 29 finite cells (the real
+# B3 fix B1: the DIRECTED river graph for the 24 GA stations. From the PGSTNN
+# authors' code files; the station location info was extracted by this project's
+# team (see model_v3/assets/PROVENANCE.md). 24x24, only 29 finite cells (the real
 # channel links), each present in ONE direction only -- that one-way pattern
 # is the upstream/downstream signal. Values are along-channel metres.
 # Used in build_edge_features_ga; if unreadable, GA falls back to the old
 # path and warns loudly that its direction channel is dead.
-PGSTNN_LINK_MTX_XLSX = Path("./raw/PGSTNNcode&data/link_mtx_phy.xlsx")
+#
+# OS-INDEPENDENCE (2026-08-24): resolved per-target and repo-relative, so a river
+# target supplies its own directed graph as assets/{name}_link_mtx_phy.xlsx and
+# the code is portable Mac<->Windows/lab-PC. No absolute platform paths.
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+def link_mtx_path(name):
+    """Per-target directed link-matrix asset path (repo-relative, portable)."""
+    return ASSETS_DIR / f"{name}_link_mtx_phy.xlsx"
 
 OHIO_CHAINS = [
     {"03098600", "03099500"},                      # Mahoning
@@ -1035,61 +1045,65 @@ def build_edge_features_ohio(stations, coords, drain_area_by_station):
     return np.stack([base[:, :, 0], same_chain, log_ratio, base[:, :, 1]], axis=-1).astype(np.float32)
 
 
-def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None):
-    """GA: attempt along-channel distance (flowpath_xlsx) + direction
-    (adjacency_xlsx), both read-only in the Mac folder. `stations` is the
+def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None,
+                            link_mtx_xlsx=None):
+    """GA (and any river target with a directed link matrix). `stations` is the
     panel's full 24-station roster (23362095 included -- coordinator
     correction 2026-08-19, GA_EXCLUDE_STATIONS is empty).
 
-    The xlsx assets are 23x23 (verified: they cover 23 of the 24 stations).
-    Per-pair policy: a pair (i,j) uses the flow-path distance/direction only
-    if BOTH si and sj are present in the xlsx id set; otherwise that pair
-    falls back to haversine distance with direction=0 (unknown). This is
-    reported explicitly (which id(s) are missing, not guessed) rather than
-    dropping the station or discarding the whole asset for one gap.
+    OS-INDEPENDENCE / CONTROL-FLOW DECOUPLE (2026-08-24):
+    The directed link matrix (`link_mtx_xlsx`, default the repo-relative
+    assets/GA_link_mtx_phy.xlsx) is the PRIMARY source of direction/connectivity
+    and of on-link distance. It is now read INDEPENDENTLY of the flowpath/
+    adjacency xlsx: those are optional and, when absent, no longer short-circuit
+    to haversine before the link matrix is tried. When the link matrix loads and
+    covers the roster, the flowpath/adjacency assets are not needed at all (they
+    only ever fed the legacy fallback distance), so with just the link matrix the
+    output is byte-identical to the old Mac "directed" result.
 
-    Returns (edge_array [S,S,4]: distance_km/100 (flow-path where covered,
-    else haversine), along-channel flag unused (folded into distance
-    column -- see below), direction (+1 downstream/-1 upstream/0
-    unknown/uncovered), self-loop; loaded: "full" | "partial" | False)
+    Returns (edge_array [S,S,4]: distance_km/100 (link-matrix metres on real
+    channel links, else haversine), connected flag (1 on a real link),
+    direction (+1 downstream / -1 upstream / 0 unlinked), self-loop;
+    status: "directed" | "full" | "partial" | False)
     """
     S = len(stations)
+    station_set = set(stations)
+    if link_mtx_xlsx is None:
+        link_mtx_xlsx = link_mtx_path("GA")
+
+    # Haversine base is ALWAYS seeded first (never a hard early-return before the
+    # link matrix). dist_km starts from haversine km and is overwritten on links.
+    base = build_edge_features_haversine(stations, coords)  # [S,S,2]: haversine/100, self-loop
+    dist_km = base[:, :, 0].copy() * 100.0
+    direction = np.zeros((S, S), dtype=np.float32)
+    connected = np.zeros((S, S), dtype=np.float32)
+
+    # OPTIONAL flowpath/adjacency read (legacy distance refinement only). On any
+    # failure/absence set fp_idx=None and CONTINUE -- do not return early, so the
+    # link-matrix read below is always reached.
+    fp_idx = None
+    covered = set()
     try:
         fp = pd.read_excel(flowpath_xlsx, sheet_name=0)
         adj = pd.read_excel(adjacency_xlsx, sheet_name=0)
+        fp_ids = [str(x) for x in fp["site_no"]]
+        adj_ids = [str(x) for x in adj["site_no"]]
+        covered = set(fp_ids) & set(adj_ids) & station_set
+        missing = station_set - covered
+        status_fp = "full" if not missing else "partial"
+        if missing:
+            print("WARNING: GA edge-asset station-id alignment is NOT exact for all 24 stations "
+                  "-- covered stations use flow-path distances, the rest fall back to haversine.")
+            print(f"  station(s) in panel but NOT covered by both xlsx assets: {sorted(missing)}")
+        fp_idx = fp.set_index("site_no")
+        fp_idx.columns = [str(c) for c in fp_idx.columns]
+        fp_idx.index = [str(i) for i in fp_idx.index]
     except Exception as e:
-        warnings.warn(f"GA edge assets unreadable ({e}); falling back to haversine.")
-        base = build_edge_features_haversine(stations, coords)
-        return np.stack([base[:, :, 0], np.zeros((S, S), np.float32), np.zeros((S, S), np.float32),
-                          base[:, :, 1]], axis=-1).astype(np.float32), False
-
-    fp_ids = [str(x) for x in fp["site_no"]]
-    adj_ids = [str(x) for x in adj["site_no"]]
-    station_set = set(stations)
-    fp_set, adj_set = set(fp_ids), set(adj_ids)
-    covered = fp_set & adj_set & station_set
-    missing = station_set - covered
-
-    status = "full" if not missing else "partial"
-    if missing:
-        print("WARNING: GA edge-asset station-id alignment is NOT exact for all 24 stations "
-              "-- covered stations use flow-path distances, the rest fall back to haversine.")
-        print(f"  panel roster (n={len(station_set)}): {sorted(station_set)}")
-        print(f"  flowpath xlsx ids (n={len(fp_set)}): {sorted(fp_set)}")
-        print(f"  adjacency xlsx ids (n={len(adj_set)}): {sorted(adj_set)}")
-        print(f"  station(s) in panel but NOT covered by both xlsx assets: {sorted(missing)}")
-
-    fp_idx = fp.set_index("site_no")
-    fp_idx.columns = [str(c) for c in fp_idx.columns]
-    fp_idx.index = [str(i) for i in fp_idx.index]
-    adj_idx = adj.set_index("site_no")
-    adj_idx.columns = [str(c) for c in adj_idx.columns]
-    adj_idx.index = [str(i) for i in adj_idx.index]
-
-    base = build_edge_features_haversine(stations, coords)  # [S,S,2]: haversine/100, self-loop
-    dist_km = base[:, :, 0].copy() * 100.0  # start from haversine km, overwrite covered pairs below
-    direction = np.zeros((S, S), dtype=np.float32)
-    connected = np.zeros((S, S), dtype=np.float32)
+        # Not an error: flowpath/adjacency are optional and absent on this
+        # machine. The link matrix (below) carries direction + on-link distance.
+        status_fp = False
+        warnings.warn(f"GA flowpath/adjacency optional assets unreadable ({e}); "
+                      "using link matrix + haversine (this is expected off the Mac).")
 
     # ------------------------------------------------------------------
     # B3 fix B1 (2026-08-21): REAL flow direction.
@@ -1116,7 +1130,7 @@ def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None)
     # ------------------------------------------------------------------
     link_used = False
     try:
-        link = pd.read_excel(PGSTNN_LINK_MTX_XLSX, index_col=0)
+        link = pd.read_excel(link_mtx_xlsx, index_col=0)
         link.index = [str(i) for i in link.index]
         link.columns = [str(c) for c in link.columns]
         link_ids = set(link.index) & set(link.columns)
@@ -1137,20 +1151,28 @@ def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None)
                         n_links += 1
             link_used = True
             status = "directed"
-            print(f"  [GA edges] PGSTNN link_mtx_phy.xlsx: {n_links} directed pair-entries "
-                  f"over {len(stations)} stations (real channel links, one-way each)")
+            print(f"  [GA edges] link matrix {Path(link_mtx_xlsx).name}: {n_links} directed "
+                  f"pair-entries over {len(stations)} stations (real channel links, one-way each)")
+        else:
+            warnings.warn(f"GA link matrix {Path(link_mtx_xlsx).name} does not cover the roster "
+                          f"({sorted(station_set - link_ids)} missing); direction stays 0.")
     except Exception as e:
-        warnings.warn(f"PGSTNN link matrix unusable ({e}); GA direction stays 0.")
+        warnings.warn(f"GA link matrix unusable ({e}); GA direction stays 0.")
 
     if not link_used:
-        # Legacy path (kept so the failure is visible, not silent): flow-path
-        # distances where covered, direction from the symmetric adjacency ->
-        # always 0. Warn loudly, because this is the dead-channel case.
-        for i, si in enumerate(stations):
-            for j, sj in enumerate(stations):
-                if si in covered and sj in covered:
-                    dist_km[i, j] = float(fp_idx.loc[si, sj])
-        warnings.warn("GA direction channel is ALL ZERO (symmetric adjacency asset). "
+        # Legacy / degraded path: no directed link matrix. Refine distances from
+        # flowpath where BOTH stations covered (if that optional asset loaded);
+        # otherwise distances stay haversine. direction/connected remain 0 -- the
+        # dead-channel case. Warn loudly.
+        if fp_idx is not None:
+            for i, si in enumerate(stations):
+                for j, sj in enumerate(stations):
+                    if si in covered and sj in covered:
+                        dist_km[i, j] = float(fp_idx.loc[si, sj])
+            status = status_fp  # "full" / "partial" from the flowpath coverage
+        else:
+            status = False  # no link matrix AND no flowpath: haversine only
+        warnings.warn("GA direction channel is ALL ZERO (no usable directed link matrix). "
                       "Spatial results on GA are not a fair test of flow routing.")
 
     edge = np.stack([dist_km / 100.0, connected, direction, base[:, :, 1]], axis=-1).astype(np.float32)

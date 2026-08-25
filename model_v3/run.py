@@ -17,7 +17,7 @@ Ablation flags (D8/D5/D7/D9/D2):
 
 HOW TO RUN
 ----------
-./raw/codebase/.venv/bin/python model_v3/run.py --smoke \
+python model_v3/run.py --smoke \
     --spatial gated --cond global_cond --lambda adaptive --chla on
 (run from PISTNN_paper_repro/, or DATA_DIR below will not resolve)
 """
@@ -42,9 +42,15 @@ warnings.filterwarnings("ignore")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data" / "all_wq_v3"
-MAC_ROOT = Path("./raw")  # READ-ONLY, edge-feature assets only
-GA_FLOWPATH_XLSX = MAC_ROOT / "GA_station_flowpath_COMID_final.xlsx"
-GA_ADJACENCY_XLSX = MAC_ROOT / "GA_adjacency_trueHydroseq_24km_joined.xlsx"
+# OS-INDEPENDENCE (2026-08-24): edge-feature assets resolve repo-relative, not to
+# an absolute Mac path. The directed link matrix lives in model_v3/assets/ (copied
+# into the repo, portable to the lab PC). The GA flowpath/adjacency xlsx are
+# OPTIONAL legacy assets, absent on non-Mac machines; when missing, the link
+# matrix + haversine carry GA (see D.build_edge_features_ga). Kept as assets/-
+# relative paths so a future drop-in is found without code changes.
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+GA_FLOWPATH_XLSX = ASSETS_DIR / "GA_station_flowpath_COMID_final.xlsx"
+GA_ADJACENCY_XLSX = ASSETS_DIR / "GA_adjacency_trueHydroseq_24km_joined.xlsx"
 
 BATCH_SIZE = 1024
 LR_PRETRAIN = 0.0004
@@ -188,16 +194,20 @@ def check_ga_edge_alignment():
     ga["site_no"] = ga["site_no"].astype(str)
     stations = sorted(ga["site_no"].unique())  # full 24-station roster, per coordinator correction
     coords = D.coords_from_columns(ga.rename(columns={"site_no": "_s"}), "_s", "lat", "lon")
-    edge, status = D.build_edge_features_ga(stations, GA_FLOWPATH_XLSX, GA_ADJACENCY_XLSX, coords)
+    edge, status = D.build_edge_features_ga(stations, GA_FLOWPATH_XLSX, GA_ADJACENCY_XLSX, coords,
+                                            link_mtx_xlsx=D.link_mtx_path("GA"))
     print(f"  GA roster: {len(stations)} stations (23362095 included, per coordinator correction 2026-08-19)")
     print(f"  GA edge-asset load status: {status!r}")
-    if status == "full":
+    if status == "directed":
+        print("  Directed: link matrix loaded (assets/GA_link_mtx_phy.xlsx); real one-way "
+              "channel links carry connectivity + direction + along-channel distance.")
+    elif status == "full":
         print("  Loaded cleanly: xlsx station-id set == panel roster exactly.")
     elif status == "partial":
         print("  Partial: covered pairs use flow-path distance/direction; the uncovered "
               "station's pairs fall back to haversine (see WARNING above for the exact id).")
     else:
-        print("  Fallback: xlsx assets unreadable; all pairs use haversine.")
+        print("  Fallback: no usable link matrix; all pairs use haversine, direction=0.")
     return status
 
 
@@ -263,19 +273,82 @@ TARGET_COND_ID = {
 }
 
 
-def build_edge_feats_for_target(name, df, station_col, stations, coords):
-    if name == "Mendota":
-        return D.build_edge_features_haversine(stations), "trivial", 2
-    if name == "Tolo":
+def resolve_body_type(name, stations, desc_df):
+    """Body type (lake / river / estuary) for a target, from site_descriptors_v3
+    (the single source of truth). Looks up the target's stations via
+    TARGET_COND_ID; returns the majority body_type, or None if not found."""
+    if desc_df is None or name not in TARGET_COND_ID or "body_type" not in getattr(desc_df, "columns", []):
+        return None
+    id_fn = TARGET_COND_ID[name]
+    bts = []
+    for s in stations:
+        sid = id_fn(s)
+        if sid in desc_df.index:
+            bts.append(str(desc_df.loc[sid, "body_type"]).strip().lower())
+    if not bts:
+        return None
+    # majority vote (targets are homogeneous in practice)
+    return max(set(bts), key=bts.count)
+
+
+def build_edge_feats_for_target(name, df, station_col, stations, coords, desc_df=None,
+                                 body_type=None):
+    """Geometry-general edge dispatch by body_type (lake / river / estuary),
+    resolved from site_descriptors_v3 -- NOT by hardcoded target name. A new
+    target is handled by data (body_type + coords + optional per-target link
+    matrix + descriptor row), no code branch needed.
+
+    Returns (edge_array [S,S,edge_dim], status, edge_dim). Degradation ladder for
+    targets with little/no edge info is honest: it never fabricates structure it
+    lacks (see the `river` sub-select and the coords/identity fallbacks below).
+    The four existing targets reproduce their prior output exactly:
+      Mendota lake -> (S,S,2)/trivial · Tolo estuary -> (S,S,3)/tolo_haversine ·
+      GA river -> (S,S,4)/directed · Ohio river -> (S,S,4)/ohio_chains.
+    """
+    if body_type is None:
+        body_type = resolve_body_type(name, stations, desc_df)
+
+    # ---- lake: proximity/self-loop graph (trivial at S=1). 2 edge channels. ----
+    if body_type == "lake":
+        # coords=None reproduces Mendota's prior "trivial" (all-zero distance).
+        return D.build_edge_features_haversine(stations, coords), "trivial", 2
+
+    # ---- estuary: 1-D transect (haversine + transect proxy). 3 edge channels. --
+    if body_type == "estuary":
         coords_csv = DATA_DIR / "tolo_station_coords_v3.csv"
+        per_target = ASSETS_DIR / f"{name}_coords.csv"      # future targets: own coords file
+        if per_target.exists():
+            coords_csv = per_target
         return D.build_edge_features_tolo(stations, coords_csv), "tolo_haversine", 3
-    if name == "GA":
-        edge, status = D.build_edge_features_ga(stations, GA_FLOWPATH_XLSX, GA_ADJACENCY_XLSX, coords)
-        return edge, status, 4
-    if name == "Ohio":
-        drain_area_by_station = df.groupby(station_col)["drain_area_sqmi"].first().astype(float).to_dict()
-        return D.build_edge_features_ohio(stations, coords, drain_area_by_station), "ohio_chains", 4
-    return D.build_edge_features_haversine(stations, coords), "haversine_default", 2
+
+    # ---- river: directed link matrix > drainage chains > proximity. 4 channels. -
+    if body_type == "river":
+        # 1) per-target directed link matrix (GA, or any river that supplies one)
+        link_path = D.link_mtx_path(name)
+        if link_path.exists():
+            edge, status = D.build_edge_features_ga(
+                stations, GA_FLOWPATH_XLSX, GA_ADJACENCY_XLSX, coords,
+                link_mtx_xlsx=link_path)
+            return edge, status, 4
+        # 2) drainage chains + drain-area ratio (Ohio)
+        if "drain_area_sqmi" in df.columns:
+            drain_area_by_station = (df.groupby(station_col)["drain_area_sqmi"]
+                                       .first().astype(float).to_dict())
+            return D.build_edge_features_ohio(stations, coords, drain_area_by_station), "ohio_chains", 4
+        # 3) proximity only (coords, no flow): haversine padded to 4 channels
+        S = len(stations)
+        base = D.build_edge_features_haversine(stations, coords)  # [S,S,2]
+        z = np.zeros((S, S), np.float32)
+        warnings.warn(f"river target {name!r} has no link matrix or drain_area; "
+                      "using haversine proximity only (no flow/direction).")
+        return (np.stack([base[:, :, 0], z, z, base[:, :, 1]], axis=-1).astype(np.float32),
+                "river_haversine", 4)
+
+    # ---- unknown/absent geometry: honest degradation, never fabricate structure --
+    # coords present -> proximity distance graph; else identity (self-loop only),
+    # each station modelled independently, spatial term contributes nothing.
+    status = "haversine_default" if coords else "identity"
+    return D.build_edge_features_haversine(stations, coords), status, 2
 
 
 def str_or_float(x):
@@ -784,7 +857,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             coords = D.coords_from_columns(df, station_col, "lat", "lon") if "lat" in df.columns else None
         else:
             coords = None
-        edge_feats, edge_status, edge_dim = build_edge_feats_for_target(name, df, station_col, stations, coords)
+        edge_feats, edge_status, edge_dim = build_edge_feats_for_target(
+            name, df, station_col, stations, coords, desc_df=desc_df)
 
         # Chronological split: test_idx is the last 10% (unchanged from
         # before early stopping). val_idx (early-stop only) is carved from
