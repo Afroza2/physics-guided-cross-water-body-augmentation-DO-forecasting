@@ -192,44 +192,73 @@ def harmonize_nerrs(rows):
 # on an alpine oligotrophic lake) -> null its chla, keep DO/temp/fdom.
 LAKEBED_BAD_CHLA={"GL4"}
 def harmonize_lakebed(rows):
+    """HF sensor file = dense do/temp/fdom/chla; LF grab file = sparse tn/tp (+chla/do).
+    Merge both into one daily frame (concat rows -> daily mean; sparse LF days masked,
+    NO interpolation) so TP is present -> trophic can be computed (fixes the bucketing bug)."""
     for f in sorted(glob.glob(os.path.join(RAW,"lakebed","*_HF_*.csv"))):
         code=os.path.basename(f).split("_HF")[0]
-        d=pd.read_csv(f)
-        if "datetime" not in d.columns: continue
-        d["do"]=pd.to_numeric(d.get("do"),errors="coerce")
-        d["temp"]=pd.to_numeric(d.get("temp"),errors="coerce")
-        d["fdom"]=pd.to_numeric(d.get("fdom"),errors="coerce")
-        if "chla" in d.columns and code not in LAKEBED_BAD_CHLA:
-            d["chla_ugl"]=pd.to_numeric(d["chla"],errors="coerce")
+        hf=pd.read_csv(f)
+        if "datetime" not in hf.columns: continue
+        parts=[]
+        h=pd.DataFrame({"datetime":hf["datetime"]})
+        h["do"]=pd.to_numeric(hf.get("do"),errors="coerce")
+        h["temp"]=pd.to_numeric(hf.get("temp"),errors="coerce")
+        h["fdom"]=pd.to_numeric(hf.get("fdom"),errors="coerce")
+        if "chla" in hf.columns and code not in LAKEBED_BAD_CHLA:
+            h["chla_ugl"]=pd.to_numeric(hf["chla"],errors="coerce")
+        parts.append(h)
+        lf_path=f.replace("_HF_","_LF_")
+        if os.path.exists(lf_path):
+            lf=pd.read_csv(lf_path)
+            if "datetime" in lf.columns:
+                l=pd.DataFrame({"datetime":lf["datetime"]})
+                for src,dst in [("do","do"),("temp","temp"),("tn","tn"),("tp","tp")]:
+                    if src in lf.columns: l[dst]=pd.to_numeric(lf[src],errors="coerce")
+                if "chla" in lf.columns and code not in LAKEBED_BAD_CHLA:
+                    l["chla_ugl"]=pd.to_numeric(lf["chla"],errors="coerce")
+                parts.append(l)
+        d=pd.concat(parts,ignore_index=True)
         daily=_daily(d,"datetime")
-        # climate from data (cold/temperate/warm); body_type lake
-        _write(f"lakebed_{code}",daily,"lake",climate_class(daily['temp'].mean()),rows)
+        # thermal + trophic assigned authoritatively in build_descriptors; placeholder here
+        _write(f"lakebed_{code}",daily,"lake","",rows)
 
 # ---------- static descriptors + partition assignment ----------
-def trophic_class(chla_med):
-    if pd.isna(chla_med): return "unknown"
-    if chla_med<2.6: return "oligo"
-    if chla_med<8:   return "meso"
-    if chla_med<25:  return "eu"
+# THERMAL CLASSIFICATION -- manuscript AI_Engineering_journal_Draft §3.3.1:
+# metric = Ts(90), the 90th percentile of observed surface water temperature over the
+# record (upper-tail thermal exposure, cited climate-extreme metric [38]). NOT the mean.
+# Cuts: Cold Ts90<4 | Cool 4<=Ts90<25 | Warm 25<=Ts90<28 | Hot Ts90>=28. (deg C)
+def thermal_class(ts90):
+    if pd.isna(ts90): return "unknown"
+    if ts90<4:  return "Cold"
+    if ts90<25: return "Cool"
+    if ts90<28: return "Warm"
+    return "Hot"
+# TROPHIC -- recovered from codebase-code-only/classify_lake_climate.py (manuscript
+# §3.3.2). MEAN TP (ug/L) thresholds, NOT chla: <10 Oligo | <30 Meso | <100 Eu | >=100
+# Hyper. Validated 6/6 vs manuscript Table 3. Requires a TP source (lake LF tp; else unknown).
+def trophic_class_tp(mean_tp):
+    if pd.isna(mean_tp): return "unknown"
+    if mean_tp<10:  return "oligo"
+    if mean_tp<30:  return "meso"
+    if mean_tp<100: return "eu"
     return "hyper"
-def climate_class(temp_mean):
-    if pd.isna(temp_mean): return "unknown"
-    if temp_mean<12: return "cold"
-    if temp_mean<18: return "temperate"
-    return "warm"
 def build_descriptors():
     rows=[]
     for f in glob.glob(os.path.join(OUT,"*.csv")):
         b=os.path.basename(f)
         if b.startswith("_"): continue
         d=pd.read_csv(f)
-        temp_mean=d["temp"].mean()
-        chla_med=d["chla_ugl"].median()
+        temp=pd.to_numeric(d["temp"],errors="coerce")
+        ts90=temp.quantile(0.90)
+        chla_med=pd.to_numeric(d["chla_ugl"],errors="coerce").median()
+        mean_tp=pd.to_numeric(d["tp"],errors="coerce").mean() if "tp" in d.columns else np.nan
         rows.append(dict(site_id=b[:-4],
-                         temp_mean=round(temp_mean,2) if pd.notna(temp_mean) else np.nan,
+                         ts90=round(ts90,2) if pd.notna(ts90) else np.nan,
+                         temp_mean=round(temp.mean(),2) if pd.notna(temp.mean()) else np.nan,
+                         mean_tp=round(mean_tp,2) if pd.notna(mean_tp) else np.nan,
                          chla_median=round(chla_med,2) if pd.notna(chla_med) else np.nan,
-                         climate=climate_class(temp_mean),
-                         trophic=trophic_class(chla_med)))
+                         climate=thermal_class(ts90),
+                         trophic=trophic_class_tp(mean_tp)))
     return pd.DataFrame(rows)
 
 def main():
@@ -242,9 +271,13 @@ def main():
     man=pd.DataFrame(rows)
     man.to_csv(os.path.join(OUT,"_manifest.csv"),index=False)
     print("\nmanifest:\n",man.to_string(index=False))
-    # descriptors + partition (type x climate x trophic) for the balanced sampler
-    man2=man.merge(build_descriptors()[["site_id","temp_mean","chla_median","trophic"]],
-                   on="site_id",how="left")
+    # descriptors + partition (type x thermal x trophic) for the balanced sampler.
+    # THERMAL/TROPHIC come from build_descriptors (Ts90 + provisional trophic), which is
+    # the manuscript-aligned authority -- override any placeholder climate in the manifest.
+    desc=build_descriptors()
+    man2=man.drop(columns=["climate"]).merge(
+        desc[["site_id","ts90","temp_mean","mean_tp","chla_median","climate","trophic"]],
+        on="site_id",how="left")
     man2["partition"]=man2["body_type"]+"|"+man2["climate"]+"|"+man2["trophic"]
     man2.to_csv(os.path.join(OUT,"_descriptors.csv"),index=False)
     print("\ndescriptors + partitions:\n",

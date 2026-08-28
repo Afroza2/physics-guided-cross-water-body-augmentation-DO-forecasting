@@ -17,9 +17,9 @@ nerrs_marcewq,estuary,warm,MAR,2432,85.9,5.5,86.4
 nerrs_marcwwq,estuary,warm,MAR,2432,83.8,5.0,84.6
 nerrs_marmbwq,estuary,warm,MAR,2432,86.1,5.1,89.6
 nerrs_marscwq,estuary,warm,MAR,935,96.9,16.7,93.3
-lakebed_BARC,lake,warm,,2134,44.7,44.5,84.6
-lakebed_CRAM,lake,temperate,,2129,28.6,28.6,38.1
-lakebed_GL4,lake,cold,,1877,73.4,0.0,81.9
-lakebed_PRLA,lake,temperate,,2164,12.7,12.7,32.0
-lakebed_SP,lake,temperate,,6808,50.6,0.0,47.5
-lakebed_SUGG,lake,warm,,2142,37.1,37.1,86.6
+lakebed_BARC,lake,,,3458,29.9,27.6,53.9
+lakebed_CRAM,lake,,,2979,22.9,20.6,29.5
+lakebed_GL4,lake,,,8448,17.6,0.0,19.2
+lakebed_PRLA,lake,,,3335,11.5,8.4,23.7
+lakebed_SP,lake,,,8340,43.4,4.4,41.1
+lakebed_SUGG,lake,,,3453,25.4,23.2,55.4
