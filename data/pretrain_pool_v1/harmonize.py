@@ -28,10 +28,13 @@ CHANNELS = ["do","chla_ugl","temp","tn","tp","discharge_m3s","par","phyco","fdom
 DATE_MIN = pd.Timestamp("2000-01-01")  # loose sanity bounds, not an alignment clip
 DATE_MAX = pd.Timestamp("2026-12-31")
 
-def _daily(df, tcol):
+def _daily(df, tcol, extra_cols=None):
     """df has a datetime col tcol + numeric channel cols -> daily mean, NaN days kept.
     Grid spans each site's OWN min..max date (native span); missing days = NaN,
-    no interpolation. DATE_MIN/MAX are loose sanity bounds only."""
+    no interpolation. DATE_MIN/MAX are loose sanity bounds only.
+    extra_cols: optional list of additional numeric columns (e.g. salinity) to
+    daily-average and carry through alongside CHANNELS; NOT part of CHANNELS."""
+    extra_cols = extra_cols or []
     df = df.copy()
     dt = pd.to_datetime(df[tcol], errors="coerce", utc=True).dt.tz_localize(None)
     df["date"] = dt.dt.date
@@ -45,7 +48,11 @@ def _daily(df, tcol):
     for c in CHANNELS:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").mask(lambda s: s < 0)
-    g = df.groupby("date")[[c for c in CHANNELS if c in df.columns]].mean()
+    for c in extra_cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").mask(lambda s: s < 0)
+    agg_cols = [c for c in CHANNELS if c in df.columns] + [c for c in extra_cols if c in df.columns]
+    g = df.groupby("date")[agg_cols].mean()
     if len(g)==0:
         g = g.reindex([])
     else:
@@ -54,7 +61,8 @@ def _daily(df, tcol):
     g.index.name = "date"
     for c in CHANNELS:
         if c not in g.columns: g[c] = np.nan
-    return g[CHANNELS].reset_index()
+    out_cols = CHANNELS + [c for c in extra_cols if c in g.columns]
+    return g[out_cols].reset_index()
 
 def _write(site_id, daily, body_type, climate, rows, reserve=""):
     daily.to_csv(os.path.join(OUT, f"{site_id}.csv"), index=False)
@@ -181,9 +189,10 @@ def harmonize_nerrs(rows):
         df["temp"]=_swmp_mask(df,"Temp","F_Temp")       if "Temp" in df.columns else np.nan
         df["do"]=_swmp_mask(df,"DO_mgl","F_DO_mgl")     if "DO_mgl" in df.columns else np.nan
         df["chla_ugl"]=_swmp_mask(df,"ChlFluor","F_ChlFluor") if "ChlFluor" in df.columns else np.nan
+        df["salinity"]=_swmp_mask(df,"Sal","F_Sal")     if "Sal" in df.columns else np.nan
         reserve=code[:3].upper()
         clim=NERRS_CLIMATE.get(reserve,"warm")
-        daily=_daily(df,tcol)
+        daily=_daily(df,tcol,extra_cols=["salinity"])
         _write(f"nerrs_{code}",daily,"estuary",clim,rows,reserve=reserve)
 
 # ---------- LakeBed HF (subsampled spanning lakes, copied into raw/lakebed) ----------

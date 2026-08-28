@@ -231,6 +231,29 @@ def load_lake_v3(dd, lid):
     return m.drop(columns=["_d", "_n"]).sort_values("datetime").reset_index(drop=True)
 
 
+def load_pool_site_v3(pool_dir, site_id):
+    """Load a single pretrain-pool site harmonized/{site_id}.csv (see
+    data/pretrain_pool_v1/harmonize.py). Mirrors load_lake_v3 but there is
+    only one file per site (no LF/HF concat). Returns None if missing.
+    """
+    f = Path(pool_dir) / "harmonized" / f"{site_id}.csv"
+    if not f.exists():
+        return None
+    return parse_datetime(pd.read_csv(f, low_memory=False))
+
+
+def load_pool_roster(pool_dir):
+    """Read data/pretrain_pool_v1/harmonized/_descriptors.csv and return
+    (site_ids, partition_map) where partition_map[site_id] is the
+    "partition" column value (body_type|thermal).
+    """
+    f = Path(pool_dir) / "harmonized" / "_descriptors.csv"
+    df = pd.read_csv(f)
+    site_ids = df["site_id"].tolist()
+    partition_map = dict(zip(df["site_id"], df["partition"]))
+    return site_ids, partition_map
+
+
 def get_bucket(df):
     t90 = df["temp"].quantile(0.9) if "temp" in df.columns and df["temp"].notna().any() else 20.0
     th = "Hot" if t90 >= 27 else ("Warm" if t90 >= 25 else "Cool")

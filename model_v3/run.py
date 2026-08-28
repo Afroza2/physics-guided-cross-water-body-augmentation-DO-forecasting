@@ -42,6 +42,10 @@ warnings.filterwarnings("ignore")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data" / "all_wq_v3"
+# --pretrain-pool (additive, flag-guarded): pretrain source pool, replacing
+# SOURCE_LAKES/all_wq_v3 with the harmonized multi-source pool. Targets stay
+# on DATA_DIR/all_wq_v3 unchanged regardless of this flag.
+POOL_DIR = REPO_ROOT / "data" / "pretrain_pool_v1"
 # OS-INDEPENDENCE (2026-08-24): edge-feature assets resolve repo-relative, not to
 # an absolute Mac path. The directed link matrix lives in model_v3/assets/ (copied
 # into the repo, portable to the lab PC). The GA flowpath/adjacency xlsx are
@@ -722,8 +726,9 @@ def to_tensors(w, edge_dim):
 # ---------------------------------------------------------------------
 # Phase 1: pretrain (D8 arms)
 # ---------------------------------------------------------------------
-def pretrain(dd, lakes, args, desc_df, cond_stats):
-    return _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ")
+def pretrain(dd, lakes, args, desc_df, cond_stats, pool_mode=False, partition_map=None):
+    return _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
+                            pool_mode=pool_mode, partition_map=partition_map)
 
 
 # D8 partition arm (real per-bucket pretraining, porting model_v2's bucket
@@ -750,7 +755,55 @@ def pretrain_partition(dd, lakes, args, desc_df, cond_stats):
     return lib
 
 
-def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] "):
+# Explicit per-window array keys used by cat()/the oversample balancer below.
+# Kept as one list so both places stay in sync.
+_CAT_KEYS = ["X", "M", "dt", "clim", "day_sin", "day_cos", "station_mask",
+             "y_do", "m_do", "y_chla", "m_chla",
+             "phys_T", "phys_TN", "phys_TP", "phys_S", "m_T", "m_TN", "m_TP",
+             "do_last_obs", "do_last_mask"]
+
+
+def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-global] "):
+    """Resample (LOCAL RandomState only -- never the global np.random stream)
+    so every partition cell (partition_map[lid]) contributes an equal TOTAL
+    window count = the MEDIAN cell size: cells above it are SUBSAMPLED down,
+    cells below are OVERSAMPLED up (with replacement). Median (not max) keeps
+    thin-cell duplication modest and epochs small. Mutates each w in all_w in
+    place (per-window arrays in _CAT_KEYS); logs per-cell counts before/after.
+    No-op if all_w is empty.
+    """
+    from collections import defaultdict
+    cells = defaultdict(list)
+    for w in all_w:
+        cells[partition_map.get(w["lake_id"], "unknown")].append(w)
+    counts_before = {c: sum(w["X"].shape[0] for w in ws) for c, ws in cells.items()}
+    print(f"{log_prefix}pool balance -- per-cell window counts BEFORE: {counts_before}")
+    if not counts_before:
+        return
+    target = int(np.median(list(counts_before.values())))
+    rng_bal = np.random.RandomState(seed)
+    for cell, ws in cells.items():
+        sizes = [w["X"].shape[0] for w in ws]
+        offsets = np.cumsum([0] + sizes)
+        pool_n = int(offsets[-1])
+        if pool_n == 0:
+            continue
+        # draw exactly `target` rows across this cell's sites (replace when
+        # target > pool_n = oversample; else subsample without replacement),
+        # then REBUILD each site's arrays to only its selected rows.
+        picks = rng_bal.choice(pool_n, size=target, replace=(target > pool_n))
+        site_of_pick = np.searchsorted(offsets, picks, side="right") - 1
+        for si, w in enumerate(ws):
+            row_local = picks[site_of_pick == si] - offsets[si]
+            for key in _CAT_KEYS:
+                if key in w:
+                    w[key] = w[key][row_local]
+    counts_after = {c: sum(w["X"].shape[0] for w in ws) for c, ws in cells.items()}
+    print(f"{log_prefix}pool balance -- per-cell window counts AFTER:  {counts_after}")
+
+
+def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
+                     pool_mode=False, partition_map=None):
     # B2 round-2 fix 4: --pretrain-horizons picks the horizon set pretrain
     # windows/heads are built at. Default "task" == round-1's ACTUAL
     # behavior (pretrain already used D.HORIZONS=[7,14], same as fine-tune)
@@ -761,7 +814,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     phorizons = PRETRAIN_HORIZONS[args.pretrain_horizons]
     all_w = []
     for lid in lakes:
-        df = D.load_lake_v3(dd, lid)
+        # --pretrain-pool (additive): source pool sites load from the
+        # harmonized pool dir instead of all_wq_v3 LF/HF files. Flag-off
+        # path (pool_mode False) is unchanged.
+        df = D.load_pool_site_v3(POOL_DIR, lid) if pool_mode else D.load_lake_v3(dd, lid)
         if df is None or len(df) < 20:
             print(f"  [pretrain] {lid}: no/short data, skipped"); continue
         panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9)
@@ -776,6 +832,14 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         print(f"  [pretrain] {lid}: {w['X'].shape[0]} windows")
     if not all_w:
         raise RuntimeError("pretrain: no source lakes produced windows")
+
+    if pool_mode:
+        # D8-style balance: oversample (with replacement) so every
+        # body_type|thermal partition cell contributes an equal TOTAL
+        # window count, instead of letting e.g. estuary|Hot (18521 raw
+        # windows) swamp river|Cool (371 raw windows). Local RandomState
+        # only -- the global np.random stream is untouched.
+        balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix)
 
     # Pool across lakes (S=1 each) into one batch for the global model.
     def cat(key):
@@ -849,8 +913,9 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # StationAttentionGated module at all (model.attn is None), so
     # pretraining is structurally, unconditionally spatial-free -- no gate
     # parameter exists to freeze.
-    phys_params_pooled = D.get_phys_dict(pd.concat([D.load_lake_v3(dd, lk) for lk in lakes
-                                                      if D.load_lake_v3(dd, lk) is not None],
+    _load_fn = (lambda lk: D.load_pool_site_v3(POOL_DIR, lk)) if pool_mode else (lambda lk: D.load_lake_v3(dd, lk))
+    phys_params_pooled = D.get_phys_dict(pd.concat([_load_fn(lk) for lk in lakes
+                                                      if _load_fn(lk) is not None],
                                                      ignore_index=True, sort=False))
     epochs_p1 = args.max_epochs_p1 if args.early_stop else args.epochs_p1
     model, viol_hist, lam_hist, stop_info = train_pistnn(
@@ -1141,6 +1206,12 @@ def parse_args():
     ap.add_argument("--val-frac", dest="val_frac", type=float, default=0.15)
     ap.add_argument("--max-epochs-p1", dest="max_epochs_p1", type=int, default=400)
     ap.add_argument("--max-epochs-p2", dest="max_epochs_p2", type=int, default=400)
+    # Additive, guarded: pretrain phase-1 source pool = data/pretrain_pool_v1's
+    # harmonized multi-source sites (river/reservoir/estuary/lake), balanced
+    # per body_type|thermal partition cell, instead of SOURCE_LAKES/all_wq_v3.
+    # Fine-tune targets are unaffected. Default False = byte-identical to
+    # the flag-off path.
+    ap.add_argument("--pretrain-pool", dest="pretrain_pool", action="store_true", default=False)
     return ap.parse_args()
 
 
@@ -1177,8 +1248,25 @@ if __name__ == "__main__":
 
     check_ga_edge_alignment()
 
-    desc_df = D.load_site_descriptors(DATA_DIR / "site_descriptors_v3.csv")
-    cond_stats = D.fit_cond_stats(desc_df, D.SOURCE_LAKES)
+    # --pretrain-pool (additive, guarded): swap the phase-1 source roster,
+    # descriptors, and cond-stats to the harmonized multi-source pool.
+    # Targets (load_tolo/ga/ohio/mendota) stay on DATA_DIR/all_wq_v3 below,
+    # unaffected by this flag.
+    pool_partition_map = None
+    if args.pretrain_pool:
+        if not args.smoke:
+            lakes, pool_partition_map = D.load_pool_roster(POOL_DIR)
+        else:
+            # --smoke restricts the roster the same way it restricts
+            # SOURCE_LAKES on the flag-off path; narrow the pool roster
+            # to a few sites so --smoke stays fast.
+            all_pool_ids, pool_partition_map = D.load_pool_roster(POOL_DIR)
+            lakes = all_pool_ids[:3]
+        desc_df = D.load_site_descriptors(POOL_DIR / "site_descriptors_pool_v1.csv")
+        cond_stats = D.fit_cond_stats(desc_df, lakes)
+    else:
+        desc_df = D.load_site_descriptors(DATA_DIR / "site_descriptors_v3.csv")
+        cond_stats = D.fit_cond_stats(desc_df, D.SOURCE_LAKES)
     ohio_df = pd.read_csv(DATA_DIR / "Ohio_wq_v3.csv", usecols=["station_id", "drain_area_sqmi"])
     ohio_drain_stats = D.fit_drain_area_stats(ohio_df)
 
@@ -1190,7 +1278,8 @@ if __name__ == "__main__":
         bucket_lib = pretrain_partition(DATA_DIR, lakes, args, desc_df, cond_stats)
     else:
         print("\n--- Phase 1: pretrain ---")
-        base = pretrain(DATA_DIR, lakes, args, desc_df, cond_stats)
+        base = pretrain(DATA_DIR, lakes, args, desc_df, cond_stats,
+                         pool_mode=args.pretrain_pool, partition_map=pool_partition_map)
     print(f"Phase 1 wall-clock: {(time.time()-t1)/60:.2f} min")
 
     t2 = time.time()
