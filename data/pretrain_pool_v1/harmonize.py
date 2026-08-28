@@ -278,7 +278,12 @@ def main():
     man2=man.drop(columns=["climate"]).merge(
         desc[["site_id","ts90","temp_mean","mean_tp","chla_median","climate","trophic"]],
         on="site_id",how="left")
-    man2["partition"]=man2["body_type"]+"|"+man2["climate"]+"|"+man2["trophic"]
+    # PARTITION AXES (user decision 2026-08-28): body_type x thermal (Ts90). Trophic is
+    # NOT a partition key -- it stays a static/conditioning feature (kept in descriptors),
+    # available cross-type where TP exists (lakes, Tolo target). This makes the estuary TP
+    # gap irrelevant to grouping: Tolo (estuary|Hot) matches GTM/MAR (estuary|Hot) by
+    # type+thermal, the generalizability angle (unseen water body of a seen type/climate).
+    man2["partition"]=man2["body_type"]+"|"+man2["climate"]
     man2.to_csv(os.path.join(OUT,"_descriptors.csv"),index=False)
     print("\ndescriptors + partitions:\n",
           man2[["site_id","body_type","climate","trophic","temp_mean","chla_median","partition"]].to_string(index=False))
