@@ -45,6 +45,32 @@ from numpy.lib.stride_tricks import sliding_window_view
 LOOKBACK = 14
 HORIZONS = [7, 14]
 
+# --do-target vs_saturation/vs_saturation_seasonal (numpy, D9 data-side):
+# Benson-Krause (1984) DOsat -- a numpy twin of losses.do_sat_torch, kept
+# manually in sync (same coefficients; see losses.py module docstring for
+# the derivation). Used ONLY here, to build the leak-free seasonal-
+# departure climatology below -- never for the physics loss, which stays
+# exclusively in losses.py/torch.
+_BK_C0 = -139.34411
+_BK_C1 = 1.575701e5
+_BK_C2 = -6.642308e7
+_BK_C3 = 1.243800e10
+_BK_C4 = -8.621949e11
+_BK_S1 = 0.017674
+_BK_S2 = -10.754
+_BK_S3 = 2140.7
+
+
+def do_sat_np(T_raw, S_raw=0.0):
+    """DOsat(T, S) numpy twin of losses.do_sat_torch -- see that function's
+    docstring. T_raw in raw deg C, S_raw in raw psu (default 0 = freshwater)."""
+    T_raw = np.asarray(T_raw, dtype=np.float64)
+    S_raw = np.asarray(S_raw, dtype=np.float64)
+    Tk = T_raw + 273.15
+    lnC = (_BK_C0 + _BK_C1 / Tk + _BK_C2 / Tk ** 2 + _BK_C3 / Tk ** 3 + _BK_C4 / Tk ** 4
+           - S_raw * (_BK_S1 + _BK_S2 / Tk + _BK_S3 / Tk ** 2))
+    return np.exp(lnC)
+
 # Dynamic per-timestep channels. discharge_m3s is present for BOTH river
 # targets -- verified against the v3 panel 2026-08-24: GA mask_frac 0.875
 # (17,572 real obs), Ohio 0.751 (18,336). It is all-NaN (mask 0) for the
@@ -481,9 +507,48 @@ def _site_salinity_at(panel, s, tc, want_valid):
     return float(panel["sal_median"][s])
 
 
+def _compute_seasonal_departure_climatology(panel, dyn_cols, train_frac):
+    """--do-target vs_saturation_seasonal (V2): per-site month-of-year mean
+    of (DO_obs - DOsat(seasonal_temp, median_salinity)), fit on that site's
+    TRAIN split only -- same chronological cut as _compute_climatology /
+    build_station_panel_v3's own clim fit (train_frac). seasonal_temp here
+    IS the site's own month climatology temp (panel['clim'][..., temp_i]),
+    matching the baseline definition used downstream in make_windows_v3/
+    run.py (do_saturation_baseline = do_sat(seasonal_temp_at_horizon,
+    median_salinity_at_horizon)) -- so a train-split day's departure is
+    DO_obs(that day) - DOsat(clim_temp at that day, site median salinity).
+    Where a site has no real DO observation for a given month in its train
+    split, departure = 0.0 (no fabrication, per plan).
+    Returns [S, 12] float32 array, month index 0=Jan .. 11=Dec.
+    """
+    S = panel["X"].shape[0]
+    if "do" not in dyn_cols or "temp" not in dyn_cols:
+        return np.zeros((S, 12), dtype=np.float32)
+    do_i = dyn_cols.index("do"); temp_i = dyn_cols.index("temp")
+    X, M, clim = panel["X"], panel["M"], panel["clim"]
+    T = X.shape[1]
+    months = pd.DatetimeIndex(panel["dates"]).month.values
+    cut = int(round(T * train_frac))
+    sal_median = panel["sal_median"]
+    out = np.zeros((S, 12), dtype=np.float32)
+    for s in range(S):
+        valid = (M[s, :, do_i] > 0).copy()
+        valid[cut:] = False
+        for mo in range(1, 13):
+            sel = valid & (months == mo)
+            if sel.any():
+                seasonal_temp = clim[s, sel, temp_i]
+                baseline = do_sat_np(seasonal_temp, float(sal_median[s]))
+                dep = X[s, sel, do_i] - baseline
+                out[s, mo - 1] = float(np.mean(dep))
+            else:
+                out[s, mo - 1] = 0.0
+    return out
+
+
 def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do", "chla_ugl"),
                      dyn_cols=DYN_COLS, window_mode="days", tol_daily=2, tol_sparse=5,
-                     sparse_threshold_days=7):
+                     sparse_threshold_days=7, train_frac=0.9):
     """Roll the panel into [B, S, L, C] windows.
 
     window_mode="days" (default, UNCHANGED from round 1 -- byte-identical
@@ -624,11 +689,37 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
 
     station_mask = Mw.any(axis=(2, 3))  # [B, S] -- station had >=1 real channel obs in this window
 
+    # --do-target vs_saturation/vs_saturation_seasonal (V1/V2, additive --
+    # only consumed by run.py when args.do_target != "absolute"): leak-free
+    # baseline covariates at t+H. seasonal_temp_at_horizon/median_salinity_
+    # at_horizon use ONLY climatological temp (panel['clim'], never phys_T's
+    # true future value) + per-site TRAIN-split median salinity -- see the
+    # LEAK RULE in run.py. seasonal_departure_climatology is V2's
+    # per-site month-mean(DO_obs - DOsat(seasonal_temp, median_sal)),
+    # train-split only (_compute_seasonal_departure_climatology above).
+    seasonal_temp_at_horizon = np.zeros((B, S, H), dtype=np.float32)
+    median_salinity_at_horizon = np.zeros((B, S, H), dtype=np.float32)
+    seasonal_departure_climatology = np.zeros((B, S, H), dtype=np.float32)
+    if temp_i is not None:
+        departure_month = _compute_seasonal_departure_climatology(panel, dyn_cols, train_frac)
+        months_all = pd.DatetimeIndex(panel["dates"]).month.values
+        for hi, Hh in enumerate(horizons):
+            tgt = keep + (lb - 1 + Hh)
+            tgt_c = np.clip(tgt, 0, T - 1)
+            seasonal_temp_at_horizon[:, :, hi] = panel["clim"][:, tgt_c, temp_i].T
+            mo_at_tgt = months_all[tgt_c]  # [B], 1..12
+            for si in range(S):
+                median_salinity_at_horizon[:, si, hi] = panel["sal_median"][si]
+                seasonal_departure_climatology[:, si, hi] = departure_month[si, mo_at_tgt - 1]
+
     return {"X": Xw, "M": Mw, "dt": Dw, "clim": Clw, "day_sin": Sinw, "day_cos": Cosw,
             "station_mask": station_mask, "do_last_obs": do_last_obs, "do_last_mask": do_last_mask,
             "y_do": y_do, "m_do": m_do, "y_chla": y_chla, "m_chla": m_chla,
             "phys_T": phys_T, "phys_TN": phys_TN, "phys_TP": phys_TP, "phys_S": phys_S,
             "m_T": m_T, "m_TN": m_TN, "m_TP": m_TP,
+            "seasonal_temp_at_horizon": seasonal_temp_at_horizon,
+            "median_salinity_at_horizon": median_salinity_at_horizon,
+            "seasonal_departure_climatology": seasonal_departure_climatology,
             "dates": panel["dates"][lb - 1 + keep], "stations": panel["stations"],
             "n_windows_all_positions": n_positions, "window_mode": "days"}
 
