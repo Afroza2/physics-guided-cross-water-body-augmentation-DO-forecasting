@@ -162,7 +162,7 @@ def _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t):
     adaptive/off would otherwise weight physics differently)."""
     (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask,
-     do_sat_baseline) = val_batch
+     do_sat_baseline, chla_baseline) = val_batch
     was_training = model.training
     model.eval()
     with torch.no_grad():
@@ -479,13 +479,40 @@ def compute_do_saturation_baseline(mode, seasonal_temp, median_salinity, seasona
 
 
 # ---------------------------------------------------------------------
+# --chla-target vs_seasonal/vs_monod baseline (mirrors compute_do_saturation_
+# baseline above). LEAK RULE: seasonal_temp/seasonal_tn/seasonal_tp MUST be
+# climatological values (data.make_windows_v3's seasonal_temp_at_horizon /
+# seasonal_tn_at_horizon / seasonal_tp_at_horizon) -- NEVER phys_T/phys_TN/
+# phys_TP (the true future value at t+H), which would leak the target into
+# its own baseline. phys_T/phys_TN/phys_TP stay exclusively in the physics
+# loss (compute_physics_terms), untouched.
+# ---------------------------------------------------------------------
+def compute_chla_baseline(mode, seasonal_chla, seasonal_tn, seasonal_tp, seasonal_temp, phys_params):
+    """mode in {"vs_seasonal", "vs_monod"} (never called for "absolute").
+    seasonal_chla/seasonal_tn/seasonal_tp/seasonal_temp are torch tensors of
+    matching shape; phys_params is the per-target dict from D.get_phys_dict
+    (Kn, Kp, Tref, a). Returns a torch tensor of chla_baseline (raw ug/L).
+    vs_seasonal: the site month climatology of Chl-a itself. vs_monod: the
+    manuscript's ChlMonod = a * monod_limitation(T,TN,TP,Kn,Kp,Tref) * 12
+    (losses.monod_limitation is the EXACT Monod-Eppley form used by the
+    physics loss's growth_term, minus the chla factor -- see losses.py)."""
+    if mode == "vs_seasonal":
+        return seasonal_chla
+    if mode == "vs_monod":
+        a = phys_params["a"]; Kn = phys_params["Kn"]; Kp = phys_params["Kp"]; Tref = phys_params["Tref"]
+        monod = L.monod_limitation(seasonal_temp, seasonal_tn, seasonal_tp, Kn, Kp, Tref)
+        return a * monod * 12.0
+    raise ValueError(f"unknown chla_target mode {mode!r}")
+
+
+# ---------------------------------------------------------------------
 # Core train loop
 # ---------------------------------------------------------------------
 def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs, lr, phase,
                   cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None,
                   val_batch=None, val_cond_t=None, early_stop=True, patience=20,
                   spatial_lr=None, min_epochs=0, val_smooth=0.0, conv_tol=0.0, conv_window=5,
-                  do_target="absolute"):
+                  do_target="absolute", chla_target="absolute"):
     """`epochs` is the CEILING when early_stop is on (max-epochs-pN) and the
     EXACT fixed epoch count when early_stop is off (epochs-pN) -- the
     caller picks which one to pass. Early stopping requires val_batch (a
@@ -502,7 +529,7 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     """
     (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask,
-     do_sat_baseline) = batch
+     do_sat_baseline, chla_baseline_all) = batch
     n = X.shape[0]
     model = model.to(DEVICE).float(); model.train()
     # S1 escalation: give the (few) spatial params their own, larger LR so they
@@ -572,6 +599,7 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
             bmT = m_T[bidx].to(DEVICE); bmTN = m_TN[bidx].to(DEVICE); bmTP = m_TP[bidx].to(DEVICE)
             b_last = do_last_obs[bidx].to(DEVICE); b_last_mask = do_last_mask[bidx].to(DEVICE)
             b_do_sat_baseline = do_sat_baseline[bidx].to(DEVICE)
+            b_chla_baseline = chla_baseline_all[bidx].to(DEVICE)
             bcond = cond_t[bidx].to(DEVICE) if cond_t is not None else None
 
             opt.zero_grad(); opt_ka.zero_grad()
@@ -593,7 +621,10 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
             else:
                 do_hat_raw = sy_do.inverse_transform_torch(do_hat) + b_do_sat_baseline
             if chla_hat is not None:
-                chla_hat_raw = torch.expm1(sy_chla.inverse_transform_torch(chla_hat))
+                if chla_target == "absolute":
+                    chla_hat_raw = torch.expm1(sy_chla.inverse_transform_torch(chla_hat))
+                else:
+                    chla_hat_raw = sy_chla.inverse_transform_torch(chla_hat) + b_chla_baseline
                 chla_for_phys = chla_hat_raw
                 chla_valid = torch.ones_like(bmTN)  # predicted, always "available"
             else:
@@ -750,6 +781,7 @@ def to_tensors(w, edge_dim):
         torch.from_numpy(w["m_TP"]).float(),
         torch.from_numpy(w["do_last_obs"]).float(), torch.from_numpy(w["do_last_mask"]).float(),
         torch.from_numpy(w["do_saturation_baseline"]).float(),
+        torch.from_numpy(w["chla_baseline"]).float(),
     )
 
 
@@ -792,7 +824,8 @@ _CAT_KEYS = ["X", "M", "dt", "clim", "day_sin", "day_cos", "station_mask",
              "phys_T", "phys_TN", "phys_TP", "phys_S", "m_T", "m_TN", "m_TP",
              "do_last_obs", "do_last_mask",
              "seasonal_temp_at_horizon", "median_salinity_at_horizon",
-             "seasonal_departure_climatology"]
+             "seasonal_departure_climatology",
+             "seasonal_chla_at_horizon", "seasonal_tn_at_horizon", "seasonal_tp_at_horizon"]
 
 
 def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-global] "):
@@ -887,6 +920,18 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     seasonal_temp_all = cat("seasonal_temp_at_horizon")
     median_sal_all = cat("median_salinity_at_horizon")
     departure_all = cat("seasonal_departure_climatology")
+    seasonal_chla_all = cat("seasonal_chla_at_horizon")
+    seasonal_tn_all = cat("seasonal_tn_at_horizon")
+    seasonal_tp_all = cat("seasonal_tp_at_horizon")
+
+    # phys_params_pooled (Kn/Kp/Tref/a) is needed here already when
+    # --chla-target vs_monod (to build chla_monod_baseline before the scaler
+    # fit below), so it is computed earlier than the train_pistnn call that
+    # also consumes it further down.
+    _load_fn = (lambda lk: D.load_pool_site_v3(POOL_DIR, lk)) if pool_mode else (lambda lk: D.load_lake_v3(dd, lk))
+    phys_params_pooled = D.get_phys_dict(pd.concat([_load_fn(lk) for lk in lakes
+                                                      if _load_fn(lk) is not None],
+                                                     ignore_index=True, sort=False))
 
     sG = Scaler().fit(X_all.reshape(-1, X_all.shape[-1])[~np.isnan(X_all.reshape(-1, X_all.shape[-1])).any(1)])
     # NaNs already handled: DecayInput consumes raw X with NaN->0 upstream; scaling is applied only
@@ -915,9 +960,27 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         y_do_anomaly = y_do_all - do_sat_baseline_all
         sy_do = fit_target_scaler(y_do_anomaly, m_do_all)
         y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
-    y_chla_log = np.log1p(np.clip(y_chla_all, 0, None))
-    sy_chla = fit_target_scaler(y_chla_log, m_chla_all)
-    y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
+    # --chla-target: "absolute" (default) keeps the original log1p-Chla
+    # scaler path byte-identical. "vs_seasonal"/"vs_monod" instead fit the
+    # scaler on the SIGNED anomaly Chla_raw - chla_baseline (no log1p),
+    # mirroring the --do-target branch above. No-op when --chla off (the
+    # chla head doesn't exist, so this scaler/baseline is unused downstream).
+    if args.chla_target == "absolute":
+        y_chla_log = np.log1p(np.clip(y_chla_all, 0, None))
+        sy_chla = fit_target_scaler(y_chla_log, m_chla_all)
+        y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
+        chla_baseline_all = np.zeros_like(y_chla_all, dtype=np.float32)
+    else:
+        chla_baseline_all = compute_chla_baseline(
+            args.chla_target,
+            torch.from_numpy(seasonal_chla_all).float(),
+            torch.from_numpy(seasonal_tn_all).float(),
+            torch.from_numpy(seasonal_tp_all).float(),
+            torch.from_numpy(seasonal_temp_all).float(),
+            phys_params_pooled).numpy().astype(np.float32)
+        y_chla_anomaly = y_chla_all - chla_baseline_all
+        sy_chla = fit_target_scaler(y_chla_anomaly, m_chla_all)
+        y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
     cond_vecs = None
     if args.cond == "global_cond":
@@ -935,7 +998,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
               "phys_T": phys_T_all, "phys_TN": phys_TN_all, "phys_TP": phys_TP_all, "phys_S": phys_S_all,
               "m_T": m_T_all, "m_TN": m_TN_all, "m_TP": m_TP_all,
               "do_last_obs": last_all, "do_last_mask": last_mask_all,
-              "do_saturation_baseline": do_sat_baseline_all}
+              "do_saturation_baseline": do_sat_baseline_all, "chla_baseline": chla_baseline_all}
     tensors = to_tensors(packed, edge_dim=2)
     cond_t = torch.from_numpy(cond_vecs).float() if cond_vecs is not None else None
 
@@ -964,17 +1027,15 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # StationAttentionGated module at all (model.attn is None), so
     # pretraining is structurally, unconditionally spatial-free -- no gate
     # parameter exists to freeze.
-    _load_fn = (lambda lk: D.load_pool_site_v3(POOL_DIR, lk)) if pool_mode else (lambda lk: D.load_lake_v3(dd, lk))
-    phys_params_pooled = D.get_phys_dict(pd.concat([_load_fn(lk) for lk in lakes
-                                                      if _load_fn(lk) is not None],
-                                                     ignore_index=True, sort=False))
+    # (phys_params_pooled/_load_fn computed earlier, alongside the chla
+    # baseline -- reused here unchanged.)
     epochs_p1 = args.max_epochs_p1 if args.early_stop else args.epochs_p1
     model, viol_hist, lam_hist, stop_info = train_pistnn(
         model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
         epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t, lambda_mode=args.lam, chla_mode=args.chla,
         log_prefix=log_prefix, horizons=phorizons,
         val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience,
-        do_target=args.do_target)
+        do_target=args.do_target, chla_target=args.chla_target)
     return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
             "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
             "stop_info": stop_info}
@@ -1059,6 +1120,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         Xte_s = sG.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
         X_all_s = np.concatenate([Xtr_s, Xte_s], axis=0)
 
+        # phys_params (Kn/Kp/Tref/a) needed here already when --chla-target
+        # vs_monod (to build chla_monod_baseline before the scaler fit
+        # below); reused unchanged at the train_pistnn call further down.
+        phys_params = D.get_phys_dict(df)
+
         # --do-target: "absolute" (default) keeps the original log1p-DO
         # scaler path byte-identical. "vs_saturation"/"vs_saturation_seasonal"
         # instead fit the scaler on the SIGNED anomaly DO_raw -
@@ -1078,9 +1144,27 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             y_do_anomaly = w["y_do"] - do_sat_baseline_all
             sy_do = fit_target_scaler(y_do_anomaly[trainval_idx], w["m_do"][trainval_idx])
             y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
-        y_chla_log = np.log1p(np.clip(w["y_chla"], 0, None))
-        sy_chla = fit_target_scaler(y_chla_log[trainval_idx], w["m_chla"][trainval_idx])
-        y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
+        # --chla-target: "absolute" (default) keeps the original log1p-Chla
+        # scaler path byte-identical. "vs_seasonal"/"vs_monod" instead fit
+        # the scaler on the SIGNED anomaly Chla_raw - chla_baseline (no
+        # log1p), same trainval_idx-only fit discipline as the DO branch
+        # above. No-op when --chla off (chla head absent, unused downstream).
+        if args.chla_target == "absolute":
+            y_chla_log = np.log1p(np.clip(w["y_chla"], 0, None))
+            sy_chla = fit_target_scaler(y_chla_log[trainval_idx], w["m_chla"][trainval_idx])
+            y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
+            chla_baseline_all = np.zeros_like(w["y_chla"], dtype=np.float32)
+        else:
+            chla_baseline_all = compute_chla_baseline(
+                args.chla_target,
+                torch.from_numpy(w["seasonal_chla_at_horizon"]).float(),
+                torch.from_numpy(w["seasonal_tn_at_horizon"]).float(),
+                torch.from_numpy(w["seasonal_tp_at_horizon"]).float(),
+                torch.from_numpy(w["seasonal_temp_at_horizon"]).float(),
+                phys_params).numpy().astype(np.float32)
+            y_chla_anomaly = w["y_chla"] - chla_baseline_all
+            sy_chla = fit_target_scaler(y_chla_anomaly[trainval_idx], w["m_chla"][trainval_idx])
+            y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
         cond_t = None
         if args.cond == "global_cond":
@@ -1104,7 +1188,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                   "phys_T": w["phys_T"], "phys_TN": w["phys_TN"], "phys_TP": w["phys_TP"], "phys_S": w["phys_S"],
                   "m_T": w["m_T"], "m_TN": w["m_TN"], "m_TP": w["m_TP"],
                   "do_last_obs": w["do_last_obs"], "do_last_mask": w["do_last_mask"],
-                  "do_saturation_baseline": do_sat_baseline_all}
+                  "do_saturation_baseline": do_sat_baseline_all, "chla_baseline": chla_baseline_all}
         tensors_all = to_tensors(packed, edge_dim)
 
         def sub(idx):
@@ -1148,7 +1232,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         cond_train = cond_t_full[train_idx] if cond_t_full is not None else None
         val_tensors = sub(val_idx) if len(val_idx) > 0 else None
         cond_val = cond_t_full[val_idx] if (cond_t_full is not None and len(val_idx) > 0) else None
-        phys_params = D.get_phys_dict(df)
+        # (phys_params computed earlier, alongside the chla baseline --
+        # reused here unchanged.)
         epochs_p2 = args.max_epochs_p2 if args.early_stop else args.epochs_p2
         model, viol_hist, lam_hist, stop_info = train_pistnn(
             model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
@@ -1156,7 +1241,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS,
             val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
             spatial_lr=args.spatial_lr, min_epochs=args.min_epochs, val_smooth=args.val_smooth,
-            conv_tol=args.conv_tol, conv_window=args.conv_window, do_target=args.do_target)
+            conv_tol=args.conv_tol, conv_window=args.conv_window, do_target=args.do_target,
+            chla_target=args.chla_target)
 
         model.eval()
         test_tensors = sub(test_idx)
@@ -1166,12 +1252,17 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                                             test_tensors[3], test_tensors[4], test_tensors[5],
                                             torch.from_numpy(edge_feats).float(),
                                             station_mask=test_tensors[6], cond_vec=cond_test)
+            # to_tensors' last two positions are (do_saturation_baseline,
+            # chla_baseline) -- test_tensors[-2]/[-1] respectively.
             if args.do_target == "absolute":
                 do_hat_raw = torch.expm1(sy_do.inverse_transform_torch(do_hat)).numpy()
             else:
-                do_hat_raw = (sy_do.inverse_transform_torch(do_hat) + test_tensors[-1]).numpy()
+                do_hat_raw = (sy_do.inverse_transform_torch(do_hat) + test_tensors[-2]).numpy()
             if chla_hat is not None:
-                chla_hat_raw = torch.expm1(sy_chla.inverse_transform_torch(chla_hat)).numpy()
+                if args.chla_target == "absolute":
+                    chla_hat_raw = torch.expm1(sy_chla.inverse_transform_torch(chla_hat)).numpy()
+                else:
+                    chla_hat_raw = (sy_chla.inverse_transform_torch(chla_hat) + test_tensors[-1]).numpy()
 
         final_viol = viol_hist[-1] if viol_hist else float("nan")
         for var, y_true_all, y_hat, m_all in [
@@ -1233,6 +1324,19 @@ def parse_args():
     # future value) -- that stays exclusively in the physics loss.
     ap.add_argument("--do-target", dest="do_target",
                      choices=["absolute", "vs_saturation", "vs_saturation_seasonal"],
+                     default="absolute")
+    # Chl-a anomaly-vs-baseline reparam (additive; default "absolute" is the
+    # unmodified paper-reproduction log-Chla path, byte-identical). "vs_seasonal"
+    # predicts Chla_raw - chla_seasonal_baseline (the site month climatology of
+    # Chl-a itself); "vs_monod" predicts Chla_raw - chla_monod_baseline, the
+    # manuscript's ChlMonod = a*monod_limitation(T,TN,TP,Kn,Kp,Tref)*12
+    # evaluated at CLIMATOLOGICAL temp/TN/TP (seasonal_temp_at_horizon,
+    # seasonal_tn_at_horizon, seasonal_tp_at_horizon -- see data.make_windows_v3
+    # and compute_chla_baseline below). NEVER uses phys_T/phys_TN/phys_TP (the
+    # true future value) -- that stays exclusively in the physics loss.
+    # Independent of --do-target; a no-op when --chla off (no chla head).
+    ap.add_argument("--chla-target", dest="chla_target",
+                     choices=["absolute", "vs_seasonal", "vs_monod"],
                      default="absolute")
     # B2 round-2 fix 3: window construction mode. "days" (default) is
     # BYTE-IDENTICAL to round 1 (handoff-plan-B2fix.md requirement).

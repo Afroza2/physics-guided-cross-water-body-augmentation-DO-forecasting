@@ -712,11 +712,36 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
                 median_salinity_at_horizon[:, si, hi] = panel["sal_median"][si]
                 seasonal_departure_climatology[:, si, hi] = departure_month[si, mo_at_tgt - 1]
 
+    # --chla-target vs_seasonal/vs_monod (additive, mirrors the --do-target
+    # covariates above): leak-free climatological covariates at t+H, used
+    # ONLY by run.py when args.chla_target != "absolute". seasonal_chla/
+    # seasonal_tn/seasonal_tp_at_horizon come from panel["clim"] (site
+    # month-of-year climatology, TRAIN-split only per build_station_panel_v3's
+    # own clim fit) -- NEVER the true future value (phys_TN/phys_TP or the
+    # raw y_chla beyond the target itself). Where the underlying channel is
+    # absent, emit 0 (no fabrication), same convention as phys_T's else
+    # branch above.
+    seasonal_chla_at_horizon = np.zeros((B, S, H), dtype=np.float32)
+    seasonal_tn_at_horizon = np.zeros((B, S, H), dtype=np.float32)
+    seasonal_tp_at_horizon = np.zeros((B, S, H), dtype=np.float32)
+    for hi, Hh in enumerate(horizons):
+        tgt = keep + (lb - 1 + Hh)
+        tgt_c = np.clip(tgt, 0, T - 1)
+        if chla_i is not None:
+            seasonal_chla_at_horizon[:, :, hi] = panel["clim"][:, tgt_c, chla_i].T
+        if tn_i is not None:
+            seasonal_tn_at_horizon[:, :, hi] = panel["clim"][:, tgt_c, tn_i].T
+        if tp_i is not None:
+            seasonal_tp_at_horizon[:, :, hi] = panel["clim"][:, tgt_c, tp_i].T
+
     return {"X": Xw, "M": Mw, "dt": Dw, "clim": Clw, "day_sin": Sinw, "day_cos": Cosw,
             "station_mask": station_mask, "do_last_obs": do_last_obs, "do_last_mask": do_last_mask,
             "y_do": y_do, "m_do": m_do, "y_chla": y_chla, "m_chla": m_chla,
             "phys_T": phys_T, "phys_TN": phys_TN, "phys_TP": phys_TP, "phys_S": phys_S,
             "m_T": m_T, "m_TN": m_TN, "m_TP": m_TP,
+            "seasonal_chla_at_horizon": seasonal_chla_at_horizon,
+            "seasonal_tn_at_horizon": seasonal_tn_at_horizon,
+            "seasonal_tp_at_horizon": seasonal_tp_at_horizon,
             "seasonal_temp_at_horizon": seasonal_temp_at_horizon,
             "median_salinity_at_horizon": median_salinity_at_horizon,
             "seasonal_departure_climatology": seasonal_departure_climatology,
