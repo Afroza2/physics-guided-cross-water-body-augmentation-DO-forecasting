@@ -487,21 +487,41 @@ def compute_do_saturation_baseline(mode, seasonal_temp, median_salinity, seasona
 # its own baseline. phys_T/phys_TN/phys_TP stay exclusively in the physics
 # loss (compute_physics_terms), untouched.
 # ---------------------------------------------------------------------
-def compute_chla_baseline(mode, seasonal_chla, seasonal_tn, seasonal_tp, seasonal_temp, phys_params):
-    """mode in {"vs_seasonal", "vs_monod"} (never called for "absolute").
-    seasonal_chla/seasonal_tn/seasonal_tp/seasonal_temp are torch tensors of
-    matching shape; phys_params is the per-target dict from D.get_phys_dict
-    (Kn, Kp, Tref, a). Returns a torch tensor of chla_baseline (raw ug/L).
+def compute_chla_baseline(mode, seasonal_chla, seasonal_tn, seasonal_tp, seasonal_temp, phys_params,
+                           harmonic_chla_baseline=None, monod_site_scale=None):
+    """mode in {"vs_seasonal", "vs_monod", "vs_seasonal_harmonic", "vs_monod_scaled"}
+    (never called for "absolute"). seasonal_chla/seasonal_tn/seasonal_tp/
+    seasonal_temp are torch tensors of matching shape; phys_params is the
+    per-target dict from D.get_phys_dict (Kn, Kp, Tref, a). Returns a torch
+    tensor of chla_baseline (raw ug/L).
     vs_seasonal: the site month climatology of Chl-a itself. vs_monod: the
     manuscript's ChlMonod = a * monod_limitation(T,TN,TP,Kn,Kp,Tref) * 12
     (losses.monod_limitation is the EXACT Monod-Eppley form used by the
-    physics loss's growth_term, minus the chla factor -- see losses.py)."""
+    physics loss's growth_term, minus the chla factor -- see losses.py).
+    vs_seasonal_harmonic (additive): a smoother per-site harmonic/Fourier
+    fit of the Chl-a climatology (data.make_windows_v3's harmonic_chla_
+    baseline -- see data._fit_harmonic_chla_climatology), passed in
+    verbatim; required (KeyError-shaped AssertionError below) when this
+    mode is selected.
+    vs_monod_scaled (additive): the same vs_monod curve, evaluated at the
+    SAME leak-free climatological seasonal_temp/tn/tp inputs, scaled by
+    monod_site_scale (data.make_windows_v3's per-site least-squares-
+    through-origin fit -- see data._fit_monod_site_scale). Required when
+    this mode is selected."""
     if mode == "vs_seasonal":
         return seasonal_chla
     if mode == "vs_monod":
         a = phys_params["a"]; Kn = phys_params["Kn"]; Kp = phys_params["Kp"]; Tref = phys_params["Tref"]
         monod = L.monod_limitation(seasonal_temp, seasonal_tn, seasonal_tp, Kn, Kp, Tref)
         return a * monod * 12.0
+    if mode == "vs_seasonal_harmonic":
+        assert harmonic_chla_baseline is not None, "vs_seasonal_harmonic requires harmonic_chla_baseline"
+        return harmonic_chla_baseline
+    if mode == "vs_monod_scaled":
+        assert monod_site_scale is not None, "vs_monod_scaled requires monod_site_scale"
+        a = phys_params["a"]; Kn = phys_params["Kn"]; Kp = phys_params["Kp"]; Tref = phys_params["Tref"]
+        monod = L.monod_limitation(seasonal_temp, seasonal_tn, seasonal_tp, Kn, Kp, Tref)
+        return monod_site_scale * (a * monod * 12.0)
     raise ValueError(f"unknown chla_target mode {mode!r}")
 
 
@@ -1129,7 +1149,8 @@ _CAT_KEYS = ["X", "M", "dt", "clim", "day_sin", "day_cos", "station_mask",
              "do_last_obs", "do_last_mask",
              "seasonal_temp_at_horizon", "median_salinity_at_horizon",
              "seasonal_departure_climatology",
-             "seasonal_chla_at_horizon", "seasonal_tn_at_horizon", "seasonal_tp_at_horizon"]
+             "seasonal_chla_at_horizon", "seasonal_tn_at_horizon", "seasonal_tp_at_horizon",
+             "harmonic_chla_baseline", "monod_site_scale"]
 
 
 # Binary/mask per-window keys (0/1 "is this entry real" indicators). A
@@ -1298,11 +1319,20 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
-        w = D.make_windows_v3(panel, D.LOOKBACK, phorizons, window_mode=args.window)
+        # phys_params (Kn/Kp/Tref/a) computed here, BEFORE make_windows_v3,
+        # only so --chla-target vs_monod_scaled can fit this site's
+        # monod_site_scale inside make_windows_v3 (data._fit_monod_site_
+        # scale needs Kn/Kp/Tref/a). Passed through unconditionally (cheap,
+        # scalar dict); make_windows_v3 only uses it when chla_i is present,
+        # and every other --chla-target mode ignores the resulting
+        # monod_site_scale array entirely (all-ones no-op otherwise).
+        site_phys_params = D.get_phys_dict(df)
+        w = D.make_windows_v3(panel, D.LOOKBACK, phorizons, window_mode=args.window,
+                               phys_params=site_phys_params)
         if w is None:
             print(f"  [pretrain] {lid}: <10 windows, skipped"); continue
         w["lake_id"] = lid
-        w["phys_params"] = D.get_phys_dict(df)
+        w["phys_params"] = site_phys_params
         all_w.append(w)
         print(f"  [pretrain] {lid}: {w['X'].shape[0]} windows")
     if not all_w:
@@ -1340,6 +1370,8 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     seasonal_chla_all = cat("seasonal_chla_at_horizon")
     seasonal_tn_all = cat("seasonal_tn_at_horizon")
     seasonal_tp_all = cat("seasonal_tp_at_horizon")
+    harmonic_chla_all = cat("harmonic_chla_baseline")
+    monod_scale_all = cat("monod_site_scale")
 
     # phys_params_pooled (Kn/Kp/Tref/a) is needed here already when
     # --chla-target vs_monod (to build chla_monod_baseline before the scaler
@@ -1378,10 +1410,11 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         sy_do = fit_target_scaler(y_do_anomaly, m_do_all)
         y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
     # --chla-target: "absolute" (default) keeps the original log1p-Chla
-    # scaler path byte-identical. "vs_seasonal"/"vs_monod" instead fit the
-    # scaler on the SIGNED anomaly Chla_raw - chla_baseline (no log1p),
-    # mirroring the --do-target branch above. No-op when --chla off (the
-    # chla head doesn't exist, so this scaler/baseline is unused downstream).
+    # scaler path byte-identical. "vs_seasonal"/"vs_monod"/"vs_seasonal_
+    # harmonic"/"vs_monod_scaled" instead fit the scaler on the SIGNED
+    # anomaly Chla_raw - chla_baseline (no log1p), mirroring the --do-target
+    # branch above. No-op when --chla off (the chla head doesn't exist, so
+    # this scaler/baseline is unused downstream).
     if args.chla_target == "absolute":
         y_chla_log = np.log1p(np.clip(y_chla_all, 0, None))
         sy_chla = fit_target_scaler(y_chla_log, m_chla_all)
@@ -1394,7 +1427,9 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
             torch.from_numpy(seasonal_tn_all).float(),
             torch.from_numpy(seasonal_tp_all).float(),
             torch.from_numpy(seasonal_temp_all).float(),
-            phys_params_pooled).numpy().astype(np.float32)
+            phys_params_pooled,
+            harmonic_chla_baseline=torch.from_numpy(harmonic_chla_all).float(),
+            monod_site_scale=torch.from_numpy(monod_scale_all).float()).numpy().astype(np.float32)
         y_chla_anomaly = y_chla_all - chla_baseline_all
         sy_chla = fit_target_scaler(y_chla_anomaly, m_chla_all)
         y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
@@ -1623,7 +1658,15 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         panel = D.build_station_panel_v3(df, station_col, train_frac=0.9)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
-        w = D.make_windows_v3(panel, D.LOOKBACK, D.HORIZONS, window_mode=args.window)
+        # phys_params (Kn/Kp/Tref/a) computed here, BEFORE make_windows_v3
+        # (moved up from its old post-window position below), only so
+        # --chla-target vs_monod_scaled can fit this target's per-site
+        # monod_site_scale inside make_windows_v3 (data._fit_monod_site_
+        # scale needs Kn/Kp/Tref/a). Reused unchanged at the train_pistnn
+        # call further down, exactly as before.
+        phys_params = D.get_phys_dict(df)
+        w = D.make_windows_v3(panel, D.LOOKBACK, D.HORIZONS, window_mode=args.window,
+                               phys_params=phys_params)
         if w is None:
             print(f"  [finetune] {name}: <10 windows, skipped"); continue
         if args.window == "obs":
@@ -1669,10 +1712,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         Xte_s = sG.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
         X_all_s = np.concatenate([Xtr_s, Xte_s], axis=0)
 
-        # phys_params (Kn/Kp/Tref/a) needed here already when --chla-target
-        # vs_monod (to build chla_monod_baseline before the scaler fit
-        # below); reused unchanged at the train_pistnn call further down.
-        phys_params = D.get_phys_dict(df)
+        # (phys_params computed earlier, right before make_windows_v3 --
+        # reused here unchanged.)
 
         # --do-target: "absolute" (default) keeps the original log1p-DO
         # scaler path byte-identical. "vs_saturation"/"vs_saturation_seasonal"
@@ -1694,10 +1735,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             sy_do = fit_target_scaler(y_do_anomaly[trainval_idx], w["m_do"][trainval_idx])
             y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
         # --chla-target: "absolute" (default) keeps the original log1p-Chla
-        # scaler path byte-identical. "vs_seasonal"/"vs_monod" instead fit
-        # the scaler on the SIGNED anomaly Chla_raw - chla_baseline (no
-        # log1p), same trainval_idx-only fit discipline as the DO branch
-        # above. No-op when --chla off (chla head absent, unused downstream).
+        # scaler path byte-identical. "vs_seasonal"/"vs_monod"/"vs_seasonal_
+        # harmonic"/"vs_monod_scaled" instead fit the scaler on the SIGNED
+        # anomaly Chla_raw - chla_baseline (no log1p), same trainval_idx-only
+        # fit discipline as the DO branch above. No-op when --chla off
+        # (chla head absent, unused downstream).
         if args.chla_target == "absolute":
             y_chla_log = np.log1p(np.clip(w["y_chla"], 0, None))
             sy_chla = fit_target_scaler(y_chla_log[trainval_idx], w["m_chla"][trainval_idx])
@@ -1710,7 +1752,9 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                 torch.from_numpy(w["seasonal_tn_at_horizon"]).float(),
                 torch.from_numpy(w["seasonal_tp_at_horizon"]).float(),
                 torch.from_numpy(w["seasonal_temp_at_horizon"]).float(),
-                phys_params).numpy().astype(np.float32)
+                phys_params,
+                harmonic_chla_baseline=torch.from_numpy(w["harmonic_chla_baseline"]).float(),
+                monod_site_scale=torch.from_numpy(w["monod_site_scale"]).float()).numpy().astype(np.float32)
             y_chla_anomaly = w["y_chla"] - chla_baseline_all
             sy_chla = fit_target_scaler(y_chla_anomaly[trainval_idx], w["m_chla"][trainval_idx])
             y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
@@ -1813,11 +1857,25 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                 else:
                     chla_hat_raw = (sy_chla.inverse_transform_torch(chla_hat) + test_tensors[-1]).numpy()
 
+        # --chla-target ACC (Build 3, additive, CHLA rows only): Pearson
+        # correlation between the predicted Chl-a anomaly and the observed
+        # Chl-a anomaly, BOTH relative to a FIXED climatology reference --
+        # the site's RAW seasonal Chl-a climatology at the test windows'
+        # target dates (w["seasonal_chla_at_horizon"], the same
+        # panel["clim"]-derived covariate the existing vs_seasonal/vs_monod
+        # modes already emit -- see data.make_windows_v3). This reference is
+        # fixed across every --chla-target mode (absolute, vs_seasonal,
+        # vs_monod, vs_seasonal_harmonic, vs_monod_scaled), so ACC values
+        # are comparable across modes even though each mode's own
+        # reconstruction baseline differs.
+        clim_ref_all = w.get("seasonal_chla_at_horizon")
+
         final_viol = viol_hist[-1] if viol_hist else float("nan")
         for var, y_true_all, y_hat, m_all in [
             ("DO", w["y_do"], do_hat_raw, w["m_do"]),
         ] + ([("CHLA", w["y_chla"], chla_hat_raw, w["m_chla"])] if chla_hat is not None else []):
             y_true_te = y_true_all[test_idx]; m_te = m_all[test_idx]
+            clim_ref_te = clim_ref_all[test_idx] if (var == "CHLA" and clim_ref_all is not None) else None
             for hi, H in enumerate(D.HORIZONS):
                 valid = m_te[:, :, hi] > 0
                 yt = y_true_te[:, :, hi][valid]; yp = y_hat[:, :, hi][valid]
@@ -1827,17 +1885,28 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                 rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
                 ss_res = float(np.sum((yt - yp) ** 2)); ss_tot = float(np.sum((yt - yt.mean()) ** 2))
                 r2 = float(1 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
-                rows.append({"Target": name, "Variable": var, "Horizon_d": H, "Seed": args.seed,
-                             "R2": round(r2, 4), "RMSE": round(rmse, 4), "MAE": round(mae, 4),
-                             "N_test": int(len(yt)), "DOsat_violation_rate": round(final_viol, 4),
-                             "edge_status": edge_status, "spatial": args.spatial, "cond": args.cond,
-                             "lambda_mode": args.lam, "chla_mode": args.chla, "missing_mode": args.missing,
-                             "p2_early_stop": stop_info["early_stop"],
-                             "p2_stopping_epoch": stop_info["stopping_epoch"],
-                             "p2_best_epoch": stop_info["best_epoch"],
-                             "p2_best_val_loss": stop_info["best_val_loss"]})
+                row = {"Target": name, "Variable": var, "Horizon_d": H, "Seed": args.seed,
+                       "R2": round(r2, 4), "RMSE": round(rmse, 4), "MAE": round(mae, 4),
+                       "N_test": int(len(yt)), "DOsat_violation_rate": round(final_viol, 4),
+                       "edge_status": edge_status, "spatial": args.spatial, "cond": args.cond,
+                       "lambda_mode": args.lam, "chla_mode": args.chla, "missing_mode": args.missing,
+                       "p2_early_stop": stop_info["early_stop"],
+                       "p2_stopping_epoch": stop_info["stopping_epoch"],
+                       "p2_best_epoch": stop_info["best_epoch"],
+                       "p2_best_val_loss": stop_info["best_val_loss"]}
+                acc_str = ""
+                if var == "CHLA":
+                    acc = float("nan")
+                    if clim_ref_te is not None:
+                        cr = clim_ref_te[:, :, hi][valid]
+                        pred_anom = yp - cr; obs_anom = yt - cr
+                        if len(obs_anom) >= 2 and np.std(pred_anom) > 0 and np.std(obs_anom) > 0:
+                            acc = float(np.corrcoef(pred_anom, obs_anom)[0, 1])
+                    row["ACC"] = round(acc, 4) if not np.isnan(acc) else float("nan")
+                    acc_str = f" ACC={row['ACC']:.4f}" if not np.isnan(acc) else " ACC=nan"
+                rows.append(row)
                 print(f"    {name} {var} H={H}d: R2={r2:.4f} RMSE={rmse:.4f} N={len(yt)} "
-                      f"violation_rate={final_viol:.4f}")
+                      f"violation_rate={final_viol:.4f}{acc_str}")
     return rows, window_notes
 
 
@@ -1883,9 +1952,18 @@ def parse_args():
     # seasonal_tn_at_horizon, seasonal_tp_at_horizon -- see data.make_windows_v3
     # and compute_chla_baseline below). NEVER uses phys_T/phys_TN/phys_TP (the
     # true future value) -- that stays exclusively in the physics loss.
+    # "vs_seasonal_harmonic" (additive): same idea as vs_seasonal but the
+    # baseline is a per-site harmonic/Fourier (K=3) fit of the Chl-a
+    # climatology instead of panel["clim"]'s noisy 12-raw-monthly-means
+    # (data._fit_harmonic_chla_climatology / harmonic_chla_baseline).
+    # "vs_monod_scaled" (additive): same vs_monod curve, scaled per-site by
+    # a least-squares-through-origin fit to that site's own train-split
+    # Chl-a magnitude (data._fit_monod_site_scale / monod_site_scale) --
+    # calibrates vs_monod's previously off-scale (a=10*12 fixed) baseline.
     # Independent of --do-target; a no-op when --chla off (no chla head).
     ap.add_argument("--chla-target", dest="chla_target",
-                     choices=["absolute", "vs_seasonal", "vs_monod"],
+                     choices=["absolute", "vs_seasonal", "vs_monod",
+                              "vs_seasonal_harmonic", "vs_monod_scaled"],
                      default="absolute")
     # B2 round-2 fix 3: window construction mode. "days" (default) is
     # BYTE-IDENTICAL to round 1 (handoff-plan-B2fix.md requirement).

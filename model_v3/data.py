@@ -546,9 +546,126 @@ def _compute_seasonal_departure_climatology(panel, dyn_cols, train_frac):
     return out
 
 
+def _fit_harmonic_chla_climatology(panel, dyn_cols, train_frac, K=3):
+    """--chla-target vs_seasonal_harmonic: per-site smooth (Fourier) Chl-a
+    climatology, fit on that site's TRAIN split only -- same chronological
+    cut (train_frac) as _compute_climatology / _compute_seasonal_departure_
+    climatology above, and the same "no fabrication" discipline: a site
+    with no real train-split chla_ugl observations gets an all-zero 366-day
+    lookup (never a fitted curve from nothing).
+
+    Model: chla(doy) ~= a0 + sum_{k=1..K}[a_k*cos(2*pi*k*doy/365.25) +
+    b_k*sin(2*pi*k*doy/365.25)], least-squares over (doy, chla_ugl) pairs
+    from the site's TRAIN split where chla_ugl is a real (M==1) observation.
+    K=3 is a standard small harmonic order (annual + semi-annual + a third
+    harmonic), a fixed constant -- not a tunable hyperparameter.
+
+    Returns a [S, 366] float32 lookup, index 0 = day-of-year 1 (Jan 1) ..
+    index 365 = day-of-year 366 (leap-year Dec 31), evaluated from the fit
+    at every calendar doy 1..366 (so leap and non-leap target dates both
+    resolve to a value without a separate branch).
+    """
+    S = panel["X"].shape[0]
+    lookup = np.zeros((S, 366), dtype=np.float32)
+    if "chla_ugl" not in dyn_cols:
+        return lookup
+    chla_i = dyn_cols.index("chla_ugl")
+    X, M = panel["X"], panel["M"]
+    T = X.shape[1]
+    doy_all = pd.DatetimeIndex(panel["dates"]).dayofyear.values  # [T], 1..366
+    cut = int(round(T * train_frac))
+    doy_grid = np.arange(1, 367, dtype=np.float64)
+    for s in range(S):
+        valid = (M[s, :, chla_i] > 0).copy()
+        valid[cut:] = False
+        n_valid = int(valid.sum())
+        if n_valid < 2:
+            continue
+        doy = doy_all[valid].astype(np.float64)
+        y = X[s, valid, chla_i].astype(np.float64)
+        cols = [np.ones_like(doy)]
+        for k in range(1, K + 1):
+            cols.append(np.cos(2 * np.pi * k * doy / 365.25))
+            cols.append(np.sin(2 * np.pi * k * doy / 365.25))
+        design = np.stack(cols, axis=1)  # [n_valid, 2K+1]
+        coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+        grid_cols = [np.ones_like(doy_grid)]
+        for k in range(1, K + 1):
+            grid_cols.append(np.cos(2 * np.pi * k * doy_grid / 365.25))
+            grid_cols.append(np.sin(2 * np.pi * k * doy_grid / 365.25))
+        grid_design = np.stack(grid_cols, axis=1)  # [366, 2K+1]
+        lookup[s, :] = (grid_design @ coef).astype(np.float32)
+    return lookup
+
+
+_MONOD_TEMP_COEF = 0.0633  # MUST match losses.MONOD_TEMP_COEF exactly (numpy-side reuse; data.py
+_MONOD_EPS = 1e-6          # has no torch/losses.py dependency, so the formula is duplicated here).
+
+
+def _monod_limitation_np(T_raw, TN_raw, TP_raw, Kn, Kp, Tref):
+    """Numpy mirror of losses.monod_limitation (same formula, same
+    constants) -- used only to fit monod_site_scale (--chla-target
+    vs_monod_scaled) on raw numpy train-split arrays, where importing the
+    torch-based losses.py would be unnecessary churn for a scalar fit."""
+    return (TN_raw / (TN_raw + Kn + _MONOD_EPS)) * (TP_raw / (TP_raw + Kp + _MONOD_EPS)) \
+        * np.exp(_MONOD_TEMP_COEF * (T_raw - Tref))
+
+
+def _fit_monod_site_scale(panel, dyn_cols, train_frac, phys_params):
+    """--chla-target vs_monod_scaled: per-site least-squares-through-origin
+    scale s minimizing ||chla_real - s*rawmonod||^2 over that site's TRAIN
+    split, where rawmonod = a*monod_limitation(temp,tn,tp,Kn,Kp,Tref)*12 is
+    evaluated at the site's ACTUAL (not climatological) train-split temp/
+    tn/tp -- i.e. s = sum(chla*rm) / sum(rm**2 + eps), using only rows
+    where chla AND temp/tn/tp are all real (M==1) observations on that
+    site's train split. This is a per-site SCALE CALIBRATION fit, distinct
+    from (and computed independently of) the LEAK-FREE climatological
+    baseline used at inference time in run.py's compute_chla_baseline
+    (which evaluates the scaled Monod curve at seasonal_temp/tn/tp_at_
+    horizon, never at the true future value).
+
+    Falls back to s=1.0 (logged) if a site has <2 valid points or its
+    rawmonod values are all ~0 (a division-by-~0 guard, not a tunable
+    knob -- eps=1e-6 in the denominator already prevents inf/nan; this is
+    the "no signal to calibrate against" case).
+
+    Returns a [S] float32 array of per-site scales.
+    """
+    S = panel["X"].shape[0]
+    scales = np.ones(S, dtype=np.float32)
+    need = ("chla_ugl", "temp", "tn", "tp")
+    if not all(c in dyn_cols for c in need):
+        return scales
+    chla_i, temp_i, tn_i, tp_i = (dyn_cols.index(c) for c in need)
+    X, M = panel["X"], panel["M"]
+    T = X.shape[1]
+    cut = int(round(T * train_frac))
+    a = phys_params["a"]; Kn = phys_params["Kn"]; Kp = phys_params["Kp"]; Tref = phys_params["Tref"]
+    for s in range(S):
+        valid = (M[s, :cut, chla_i] > 0) & (M[s, :cut, temp_i] > 0) \
+            & (M[s, :cut, tn_i] > 0) & (M[s, :cut, tp_i] > 0)
+        n_valid = int(valid.sum())
+        if n_valid < 2:
+            print(f"  [chla-target vs_monod_scaled] site idx {s}: {n_valid} valid train points "
+                  f"(<2), monod_site_scale fallback=1.0")
+            continue
+        chla = X[s, :cut, chla_i][valid].astype(np.float64)
+        temp = X[s, :cut, temp_i][valid].astype(np.float64)
+        tn = X[s, :cut, tn_i][valid].astype(np.float64)
+        tp = X[s, :cut, tp_i][valid].astype(np.float64)
+        rm = a * _monod_limitation_np(temp, tn, tp, Kn, Kp, Tref) * 12.0
+        denom = float(np.sum(rm ** 2) + 1e-6)
+        if np.sum(rm ** 2) < 1e-9:
+            print(f"  [chla-target vs_monod_scaled] site idx {s}: rawmonod all ~0, "
+                  f"monod_site_scale fallback=1.0")
+            continue
+        scales[s] = float(np.sum(chla * rm) / denom)
+    return scales
+
+
 def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do", "chla_ugl"),
                      dyn_cols=DYN_COLS, window_mode="days", tol_daily=2, tol_sparse=5,
-                     sparse_threshold_days=7, train_frac=0.9):
+                     sparse_threshold_days=7, train_frac=0.9, phys_params=None):
     """Roll the panel into [B, S, L, C] windows.
 
     window_mode="days" (default, UNCHANGED from round 1 -- byte-identical
@@ -734,6 +851,36 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
         if tp_i is not None:
             seasonal_tp_at_horizon[:, :, hi] = panel["clim"][:, tgt_c, tp_i].T
 
+    # --chla-target vs_seasonal_harmonic (additive, mirrors seasonal_chla_
+    # at_horizon above but from a per-site harmonic/Fourier fit instead of
+    # panel["clim"]'s noisy 12-raw-monthly-means climatology -- see
+    # _fit_harmonic_chla_climatology). Leak-free: the harmonic lookup is
+    # fit on the site's TRAIN split only; indexing it by the TARGET date's
+    # day-of-year introduces no future information (the lookup itself
+    # never sees test-split values). Where chla is entirely absent for a
+    # site (all-zero lookup row), this emits 0 (no fabrication).
+    harmonic_chla_baseline = np.zeros((B, S, H), dtype=np.float32)
+    if chla_i is not None:
+        harmonic_lookup = _fit_harmonic_chla_climatology(panel, dyn_cols, train_frac, K=3)  # [S, 366]
+        dates_all = pd.DatetimeIndex(panel["dates"])
+        doy_all = dates_all.dayofyear.values  # [T], 1..366
+        for hi, Hh in enumerate(horizons):
+            tgt = keep + (lb - 1 + Hh)
+            tgt_c = np.clip(tgt, 0, T - 1)
+            doy_tgt = doy_all[tgt_c]  # [B], 1..366
+            harmonic_chla_baseline[:, :, hi] = harmonic_lookup[:, doy_tgt - 1].T
+
+    # --chla-target vs_monod_scaled (additive): per-site scale calibrating
+    # the manuscript's ChlMonod curve to that site's own train-split Chl-a
+    # magnitude (see _fit_monod_site_scale). Only computed when the caller
+    # passes phys_params (run.py, where Kn/Kp/Tref/a are already available
+    # per lake/target); default None -> scale 1.0 everywhere (no-op,
+    # matches every other call site's behavior unaffected by this build).
+    monod_site_scale = np.ones((B, S, H), dtype=np.float32)
+    if phys_params is not None and chla_i is not None:
+        site_scales = _fit_monod_site_scale(panel, dyn_cols, train_frac, phys_params)  # [S]
+        monod_site_scale[:, :, :] = site_scales[None, :, None]
+
     return {"X": Xw, "M": Mw, "dt": Dw, "clim": Clw, "day_sin": Sinw, "day_cos": Cosw,
             "station_mask": station_mask, "do_last_obs": do_last_obs, "do_last_mask": do_last_mask,
             "y_do": y_do, "m_do": m_do, "y_chla": y_chla, "m_chla": m_chla,
@@ -742,6 +889,8 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
             "seasonal_chla_at_horizon": seasonal_chla_at_horizon,
             "seasonal_tn_at_horizon": seasonal_tn_at_horizon,
             "seasonal_tp_at_horizon": seasonal_tp_at_horizon,
+            "harmonic_chla_baseline": harmonic_chla_baseline,
+            "monod_site_scale": monod_site_scale,
             "seasonal_temp_at_horizon": seasonal_temp_at_horizon,
             "median_salinity_at_horizon": median_salinity_at_horizon,
             "seasonal_departure_climatology": seasonal_departure_climatology,
