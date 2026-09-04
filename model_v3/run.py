@@ -1112,9 +1112,9 @@ def build_nerrs_reserve_panel(pool_dir, reserve_site_ids, args, log_prefix):
 # ---------------------------------------------------------------------
 # Phase 1: pretrain (D8 arms)
 # ---------------------------------------------------------------------
-def pretrain(dd, lakes, args, desc_df, cond_stats, pool_mode=False, partition_map=None):
+def pretrain(dd, lakes, args, desc_df, cond_stats, pool_mode=False, partition_map=None, morph_stats=None):
     return _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
-                            pool_mode=pool_mode, partition_map=partition_map)
+                            pool_mode=pool_mode, partition_map=partition_map, morph_stats=morph_stats)
 
 
 # D8 partition arm (real per-bucket pretraining, porting model_v2's bucket
@@ -1287,7 +1287,7 @@ def _smote_oversample_cell(ws, offsets, pool_n, n_synth, rng_bal, cell, log_pref
 
 
 def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
-                     pool_mode=False, partition_map=None):
+                     pool_mode=False, partition_map=None, morph_stats=None):
     # B2 round-2 fix 4: --pretrain-horizons picks the horizon set pretrain
     # windows/heads are built at. Default "task" == round-1's ACTUAL
     # behavior (pretrain already used D.HORIZONS=[7,14], same as fine-tune)
@@ -1435,10 +1435,13 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
     cond_vecs = None
-    if args.cond == "global_cond":
+    if args.cond in ("global_cond", "archetype"):
         cond_list = []
         for w in all_w:
-            cv = D.cond_vector_for_site(desc_df, w["lake_id"], cond_stats)
+            if args.cond == "archetype":
+                cv = D.cond_vector_for_site_archetype(desc_df, w["lake_id"], cond_stats, morph_stats)
+            else:
+                cv = D.cond_vector_for_site(desc_df, w["lake_id"], cond_stats)
             cond_list.append(np.tile(cv[None, None, :], (w["X"].shape[0], 1, 1)))
         cond_vecs = np.concatenate(cond_list, axis=0).astype(np.float32)
 
@@ -1544,14 +1547,19 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
                 y_chla_log_s_r = sy_chla.transform(y_chla_anomaly_r.reshape(-1, 1)).reshape(y_chla_anomaly_r.shape).astype(np.float32)
 
             cond_t_r = None
-            if args.cond == "global_cond":
+            if args.cond in ("global_cond", "archetype"):
                 # Per-station cond vector (each reserve station is its own
                 # site_id/row in desc_df, same as the S=1 pool loop above --
                 # NOT one vector broadcast across all stations).
                 stat_to_sid = {sid.replace("nerrs_", ""): sid for sid in ids_here}
-                cond_per_station = np.stack(
-                    [D.cond_vector_for_site(desc_df, stat_to_sid.get(s, s), cond_stats) for s in stations_r],
-                    axis=0).astype(np.float32)  # [S, cond_dim]
+                if args.cond == "archetype":
+                    cond_per_station = np.stack(
+                        [D.cond_vector_for_site_archetype(desc_df, stat_to_sid.get(s, s), cond_stats, morph_stats)
+                         for s in stations_r], axis=0).astype(np.float32)  # [S, cond_dim]
+                else:
+                    cond_per_station = np.stack(
+                        [D.cond_vector_for_site(desc_df, stat_to_sid.get(s, s), cond_stats) for s in stations_r],
+                        axis=0).astype(np.float32)  # [S, cond_dim]
                 cond_arr_r = np.tile(cond_per_station[None, :, :], (w_r["X"].shape[0], 1, 1)).astype(np.float32)
                 cond_t_r = torch.from_numpy(cond_arr_r).float()
 
@@ -1588,8 +1596,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         # -- e.g. direction dropped for tidal estuaries -- and is harmless
         # at S=1, where PhysAdvectiveDiffusion is exact identity regardless
         # of body_type, see test_phys_arm/test_pool_multistation_panel).
-        model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
-                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads,
+        model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
+                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
+                              edge_dim=2, spatial=args.spatial,
+                              use_film=(args.cond in ("global_cond", "archetype")), heads=heads,
                               n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary")
         model.set_gate_frozen(len(groups) <= 1)
         model, viol_hist, lam_hist, stop_info = train_pistnn_multigroup(
@@ -1601,8 +1611,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
                 "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
                 "stop_info": stop_info}
 
-    model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
-                          spatial="off", use_film=(args.cond == "global_cond"), heads=heads,
+    model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
+                          cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
+                          edge_dim=2, spatial="off",
+                          use_film=(args.cond in ("global_cond", "archetype")), heads=heads,
                           n_horizons=len(phorizons), dt_cap=args.dt_cap)
     # Phase 1 has NO spatial structure by design (D4: "Phase 1 learns the
     # temporal, site-agnostic process") -- spatial is always off in pretrain
@@ -1629,7 +1641,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
 # Phase 2: fine-tune per target
 # ---------------------------------------------------------------------
 def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohio_drain_stats=None,
-                           bucket_lib=None):
+                           bucket_lib=None, morph_stats=None):
     rows = []
     window_notes = []  # B2 round-2 fix 3: per-target obs-tolerance, for the results-CSV header
     for name in target_names:
@@ -1760,17 +1772,23 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
         cond_t = None
-        if args.cond == "global_cond":
+        if args.cond in ("global_cond", "archetype"):
             cond_id_fn = TARGET_COND_ID.get(name, lambda s: None)
             drain_by_station = None
             if name == "Ohio":
                 drain_by_station = df.groupby(station_col)["drain_area_sqmi"].first().to_dict()
-            cond_arr = np.zeros((len(stations), D.COND_DIM), dtype=np.float32)
+            cond_dim_here = D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM
+            cond_arr = np.zeros((len(stations), cond_dim_here), dtype=np.float32)
             for si, s in enumerate(stations):
                 site_id = cond_id_fn(s)
                 da = drain_by_station.get(s) if drain_by_station else None
-                cond_arr[si] = D.cond_vector_for_site(desc_df, site_id, cond_stats,
-                                                        drain_area_sqmi=da, drain_area_stats=ohio_drain_stats)
+                if args.cond == "archetype":
+                    cond_arr[si] = D.cond_vector_for_site_archetype(
+                        desc_df, site_id, cond_stats, morph_stats,
+                        drain_area_sqmi=da, drain_area_stats=ohio_drain_stats)
+                else:
+                    cond_arr[si] = D.cond_vector_for_site(desc_df, site_id, cond_stats,
+                                                            drain_area_sqmi=da, drain_area_stats=ohio_drain_stats)
             cond_t_full = torch.from_numpy(np.tile(cond_arr[None, :, :], (n, 1, 1))).float()
         else:
             cond_t_full = None
@@ -1789,8 +1807,10 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
 
         set_seed(args.seed)
         heads = tgt_base["heads"]
-        model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=edge_dim,
-                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads, dt_cap=args.dt_cap,
+        model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
+                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
+                              edge_dim=edge_dim, spatial=args.spatial,
+                              use_film=(args.cond in ("global_cond", "archetype")), heads=heads, dt_cap=args.dt_cap,
                               body_type=resolve_body_type(name, stations, desc_df),
                               spatial_gate_init=args.spatial_gate_init)
         # Load the pretrained encoder/heads (strict=False: the fine-tune
@@ -1920,7 +1940,7 @@ def _git_rev():
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree", "phys"], default="gated")
-    ap.add_argument("--cond", choices=["partition", "global", "global_cond"], default="global_cond")
+    ap.add_argument("--cond", choices=["partition", "global", "global_cond", "archetype"], default="global_cond")
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
     ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
     # Transfer indispensability arm: discard phase-1 weights, train each
@@ -2098,13 +2118,26 @@ if __name__ == "__main__":
                 for sid in NERRS_RESERVES["GTM"]:
                     if sid not in lakes:
                         lakes.append(sid)
-        desc_df = D.load_site_descriptors(POOL_DIR / "site_descriptors_pool_v1.csv")
+        # --cond archetype (additive): use the enriched pool descriptor
+        # (site_descriptors_pool_v1_arch.csv, built by
+        # data/pretrain_pool_v1/build_site_descriptors_arch.py; the
+        # original site_descriptors_pool_v1.csv is untouched) so the
+        # LakeBed sites' morphology columns are available for the FiLM
+        # vector. Falls back to the plain pool descriptor for every other
+        # --cond value, byte-identical to before.
+        pool_desc_name = "site_descriptors_pool_v1_arch.csv" if args.cond == "archetype" else "site_descriptors_pool_v1.csv"
+        desc_df = D.load_site_descriptors(POOL_DIR / pool_desc_name)
         cond_stats = D.fit_cond_stats(desc_df, lakes)
     else:
         desc_df = D.load_site_descriptors(DATA_DIR / "site_descriptors_v3.csv")
         cond_stats = D.fit_cond_stats(desc_df, D.SOURCE_LAKES)
     ohio_df = pd.read_csv(DATA_DIR / "Ohio_wq_v3.csv", usecols=["station_id", "drain_area_sqmi"])
     ohio_drain_stats = D.fit_drain_area_stats(ohio_df)
+    # --cond archetype (additive): morphology z-stats fit on the same
+    # source-site roster as cond_stats. None on every other --cond path
+    # (unused there).
+    morph_stats = D.fit_archetype_cond_stats(desc_df, lakes if args.pretrain_pool else D.SOURCE_LAKES) \
+        if args.cond == "archetype" else None
 
     set_seed(args.seed)
     t1 = time.time()
@@ -2115,13 +2148,14 @@ if __name__ == "__main__":
     else:
         print("\n--- Phase 1: pretrain ---")
         base = pretrain(DATA_DIR, lakes, args, desc_df, cond_stats,
-                         pool_mode=args.pretrain_pool, partition_map=pool_partition_map)
+                         pool_mode=args.pretrain_pool, partition_map=pool_partition_map,
+                         morph_stats=morph_stats)
     print(f"Phase 1 wall-clock: {(time.time()-t1)/60:.2f} min")
 
     t2 = time.time()
     print("\n--- Phase 2: fine-tune + evaluate ---")
     rows, window_notes = finetune_and_evaluate(DATA_DIR, base, args, targets, desc_df, cond_stats, ohio_drain_stats,
-                                                bucket_lib=bucket_lib)
+                                                bucket_lib=bucket_lib, morph_stats=morph_stats)
     print(f"Phase 2 wall-clock: {(time.time()-t2)/60:.2f} min")
 
     df_out = pd.DataFrame(rows)

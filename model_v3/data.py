@@ -106,6 +106,34 @@ N_DYN = len(DYN_COLS)
 COND_DESC_COLS = ["temp_mean", "temp_seasonal_amp", "chla_ugl_log"]
 COND_DIM = 2 * len(COND_DESC_COLS) + 2  # 3 desc z + 3 miss + drain_area z + drain_area miss = 8
 
+# --cond archetype (additive, does not change COND_DIM/global_cond): the
+# global_cond 8-dim vector PLUS a 3-way body_type archetype one-hot PLUS
+# z-score+missing-flag pairs for 4 morphology fields. See
+# cond_vector_for_site_archetype / fit_archetype_cond_stats below and
+# data/pretrain_pool_v1/build_site_descriptors_arch.py (the enrichment
+# step that adds the morphology columns to a copy of the pool descriptor
+# CSV; the original site_descriptors_pool_v1.csv is untouched).
+ARCHETYPE_CLASSES = ["lentic", "lotic", "estuarine"]
+MORPH_COLS = ["mean_depth_m", "max_depth_m", "area_ha", "elevation_m"]
+ARCHETYPE_COND_DIM = COND_DIM + len(ARCHETYPE_CLASSES) + 2 * len(MORPH_COLS)  # 8 + 3 + 8 = 19
+
+
+def body_type_to_archetype(bt):
+    """Map a raw body_type string to one of ARCHETYPE_CLASSES, or None if
+    unknown/missing (lake/reservoir -> lentic, river -> lotic,
+    estuary -> estuarine)."""
+    if bt is None or (isinstance(bt, float) and pd.isna(bt)):
+        return None
+    b = str(bt).strip().lower()
+    if b in ("lake", "reservoir"):
+        return "lentic"
+    if b == "river":
+        return "lotic"
+    if b == "estuary":
+        return "estuarine"
+    return None
+
+
 BUCKETS = {
     "Meso_Cool": ["BM", "CR", "TR", "SP", "CB", "BVR", "FCR", "GL4"],
     "Eutro_Warm": ["WI"],
@@ -1261,6 +1289,59 @@ def cond_vector_for_site(desc_df, site_id, cond_stats, drain_area_sqmi=None, dra
     else:
         out[da_idx] = 0.0
         out[da_idx + 1] = 1.0
+    return out
+
+
+def fit_archetype_cond_stats(desc_df, source_site_ids):
+    """z-score stats for MORPH_COLS, fit on source sites only (same pattern
+    as fit_cond_stats/fit_drain_area_stats). Returns {col: (mean, std)}."""
+    stats = {}
+    sub = desc_df.loc[desc_df.index.intersection(source_site_ids)]
+    for c in MORPH_COLS:
+        if c not in sub.columns:
+            stats[c] = (0.0, 1.0)
+            continue
+        vals = sub[c].dropna().values.astype(float)
+        mean = float(vals.mean()) if len(vals) else 0.0
+        std = float(vals.std()) if len(vals) > 1 else 1.0
+        if std < 1e-6:
+            std = 1.0
+        stats[c] = (mean, std)
+    return stats
+
+
+def cond_vector_for_site_archetype(desc_df, site_id, cond_stats, morph_stats,
+                                    drain_area_sqmi=None, drain_area_stats=None):
+    """Returns an ARCHETYPE_COND_DIM-length float32 vector:
+    [cond_vector_for_site's COND_DIM dims] ++ [archetype one-hot, 3] ++
+    [per MORPH_COL: z, miss]. Missing archetype (body_type absent/unknown)
+    -> zeros(3). Missing morph field -> 0 + miss=1 (same graceful-degrade
+    as drain_area)."""
+    base = cond_vector_for_site(desc_df, site_id, cond_stats,
+                                 drain_area_sqmi=drain_area_sqmi, drain_area_stats=drain_area_stats)
+    out = np.zeros(ARCHETYPE_COND_DIM, dtype=np.float32)
+    out[:COND_DIM] = base
+
+    row = desc_df.loc[site_id] if site_id in desc_df.index else None
+    arch_idx = COND_DIM
+    bt = row["body_type"] if (row is not None and "body_type" in desc_df.columns) else None
+    archetype = body_type_to_archetype(bt)
+    if archetype in ARCHETYPE_CLASSES:
+        out[arch_idx + ARCHETYPE_CLASSES.index(archetype)] = 1.0
+    # else: leave zeros(3) -- unknown/missing archetype
+
+    morph_idx = arch_idx + len(ARCHETYPE_CLASSES)
+    for i, c in enumerate(MORPH_COLS):
+        mean, std = morph_stats[c]
+        val = row[c] if (row is not None and c in desc_df.columns) else np.nan
+        z_slot = morph_idx + 2 * i
+        miss_slot = z_slot + 1
+        if row is None or c not in desc_df.columns or pd.isna(val):
+            out[z_slot] = 0.0
+            out[miss_slot] = 1.0
+        else:
+            out[z_slot] = (float(val) - mean) / std
+            out[miss_slot] = 0.0
     return out
 
 
