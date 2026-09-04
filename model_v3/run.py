@@ -767,6 +767,246 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     return model, violation_history, lambda_history, stop_info
 
 
+# ---------------------------------------------------------------------
+# --pool-multistation JOINT training (additive, new): ONE model, ONE
+# optimizer, ONE loop, training the S=1 pool group AND every S>1 NERRS
+# reserve group TOGETHER as per-group minibatches (design: per-group
+# batches in one loop, no padding -- variable S per batch, since S1
+# forward already handles any S via edge_feats/station_mask shape).
+#
+# This function is ONLY reached from the --pool-multistation ON branch of
+# _pretrain_group; the flag-off path still calls train_pistnn exactly as
+# before and never executes any code here. The per-batch data+physics
+# loss below is a faithful line-for-line replication of train_pistnn's
+# per-batch block (same masked huber / physics / adaptive-lambda /
+# clip-grad / optimizer-step logic) -- kept as a literal copy rather than
+# a shared extraction so the frozen flag-off path is provably untouched
+# by this addition.
+#
+# RNG NOTE: train_pistnn's S=1 path shuffles indices via the GLOBAL
+# np.random stream (np.random.shuffle) -- that is frozen behavior and is
+# NOT touched here. This function is reached only under --pool-multistation,
+# so it uses its own LOCAL np.random.RandomState(seed) to build each
+# epoch's cross-group minibatch schedule, leaving the global stream
+# undisturbed for any code path that still relies on it.
+# ---------------------------------------------------------------------
+def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
+                             lambda_mode, chla_mode, log_prefix="", horizons=None,
+                             early_stop=True, patience=20, seed=1337,
+                             do_target="absolute", chla_target="absolute"):
+    """groups: list of dicts, each with keys
+         "name", "edge_feats" (torch [S,S,edge_dim]), "phys_params" (dict),
+         "train": tuple in the SAME 22-field layout as train_pistnn's `batch`
+                  arg (X..chla_baseline, see to_tensors/train_pistnn unpack),
+         "train_cond_t": tensor or None,
+         "val": same-layout tuple or None (empty val -> no early-stop contribution),
+         "val_cond_t": tensor or None.
+    Mirrors train_pistnn's per-batch step (see docstring there) but forms
+    ONE shuffled cross-group minibatch schedule per epoch from a LOCAL RNG
+    (see module note above -- never touches the global np.random stream),
+    and does ONE optimizer step per minibatch regardless of which group it
+    came from. Validation: combined val loss = sum over groups of each
+    group's masked val data-loss (same _eval_data_loss criterion train_pistnn
+    uses), early-stopped with the same patience mechanism. Returns
+    (model, violation_history, lambda_history, stop_info) -- same contract
+    as train_pistnn.
+    """
+    model = model.to(DEVICE).float(); model.train()
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+    k_a_module = L.ReaerationRate().to(DEVICE)
+    opt_ka = torch.optim.Adam(k_a_module.parameters(), lr=lr)
+    horizons = D.HORIZONS if horizons is None else horizons
+    horizons_t = torch.tensor([float(h) for h in horizons]).view(1, 1, -1)
+
+    rng = np.random.RandomState(seed)
+
+    for g in groups:
+        g["edge_feats"] = g["edge_feats"].to(DEVICE)
+        n_g = g["train"][0].shape[0]
+        print(f"{log_prefix}[multigroup] group={g['name']} S={g['train'][6].shape[-1]} "
+              f"n_train={n_g}")
+
+    any_val = any(g.get("val") is not None and g["val"][0].shape[0] > 0 for g in groups)
+    do_early_stop = bool(early_stop) and any_val
+    best_val = float("inf"); best_state = None; best_epoch = None; epochs_since_improve = 0
+    stopping_epoch = epochs
+
+    lam_fd, lam_sat = L.LAMBDA_ADAPTIVE_INIT, L.LAMBDA_ADAPTIVE_INIT
+    rms_ema_fd, rms_ema_sat = None, None
+    violation_history, lambda_history = [], []
+    step = 0
+
+    for epoch in range(epochs):
+        # Build this epoch's cross-group minibatch schedule: for each
+        # group, chunk its (locally shuffled) indices into BATCH_SIZE
+        # pieces, then shuffle the resulting (group_idx, batch_indices)
+        # list across groups. Local RNG only (see module note above).
+        schedule = []
+        for gi, g in enumerate(groups):
+            n_g = g["train"][0].shape[0]
+            idx_g = np.arange(n_g)
+            rng.shuffle(idx_g)
+            step_g = min(BATCH_SIZE, n_g) if n_g > 0 else BATCH_SIZE
+            for bstart in range(0, n_g, step_g):
+                schedule.append((gi, idx_g[bstart:bstart + step_g]))
+        rng.shuffle(schedule)
+
+        ep_loss = 0.0; viol_epoch = []; nb = 0; group_counts = {g["name"]: 0 for g in groups}
+        for gi, bidx in schedule:
+            g = groups[gi]
+            group_counts[g["name"]] += 1
+            (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
+             phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask,
+             do_sat_baseline, chla_baseline_all) = g["train"]
+            edge_feats_t = g["edge_feats"]
+            phys_params = g["phys_params"]
+            cond_t = g["train_cond_t"]
+            Kn, Kp, Tref = phys_params["Kn"], phys_params["Kp"], phys_params["Tref"]
+
+            bX = X[bidx].to(DEVICE); bM = M[bidx].to(DEVICE); bdt = dt[bidx].to(DEVICE)
+            bclim = clim[bidx].to(DEVICE); bsin = day_sin[bidx].to(DEVICE); bcos = day_cos[bidx].to(DEVICE)
+            bmask = station_mask[bidx].to(DEVICE)
+            by_do = y_do_log[bidx].to(DEVICE); bm_do = m_do[bidx].to(DEVICE)
+            by_chla = y_chla_log[bidx].to(DEVICE); bm_chla = m_chla[bidx].to(DEVICE)
+            bT = phys_T[bidx].to(DEVICE); bTN = phys_TN[bidx].to(DEVICE); bTP = phys_TP[bidx].to(DEVICE)
+            bS = phys_S[bidx].to(DEVICE)
+            bmT = m_T[bidx].to(DEVICE); bmTN = m_TN[bidx].to(DEVICE); bmTP = m_TP[bidx].to(DEVICE)
+            b_last = do_last_obs[bidx].to(DEVICE); b_last_mask = do_last_mask[bidx].to(DEVICE)
+            b_do_sat_baseline = do_sat_baseline[bidx].to(DEVICE)
+            b_chla_baseline = chla_baseline_all[bidx].to(DEVICE)
+            bcond = cond_t[bidx].to(DEVICE) if cond_t is not None else None
+
+            opt.zero_grad(); opt_ka.zero_grad()
+            do_hat, chla_hat, _, gate = model(bX, bM, bdt, bclim, bsin, bcos, edge_feats_t,
+                                               station_mask=bmask, cond_vec=bcond)
+
+            mask_do = (bm_do > 0).float()
+            l_do = L.masked_weighted_huber(do_hat, by_do, mask_do, bm_do)
+            if chla_hat is not None:
+                mask_chla = (bm_chla > 0).float()
+                l_chla = L.masked_weighted_huber(chla_hat, by_chla, mask_chla, bm_chla)
+                l_data = L.head_balance_loss(l_do, l_chla)
+            else:
+                l_chla = torch.tensor(0.0)
+                l_data = l_do
+
+            if do_target == "absolute":
+                do_hat_raw = torch.expm1(sy_do.inverse_transform_torch(do_hat))
+            else:
+                do_hat_raw = sy_do.inverse_transform_torch(do_hat) + b_do_sat_baseline
+            if chla_hat is not None:
+                if chla_target == "absolute":
+                    chla_hat_raw = torch.expm1(sy_chla.inverse_transform_torch(chla_hat))
+                else:
+                    chla_hat_raw = sy_chla.inverse_transform_torch(chla_hat) + b_chla_baseline
+                chla_for_phys = chla_hat_raw
+                chla_valid = torch.ones_like(bmTN)
+            else:
+                chla_for_phys = by_chla * 0.0
+                chla_valid = bm_chla
+
+            alpha, beta = model.coupling.alpha(), model.coupling.beta()
+            H_tensor = horizons_t.to(DEVICE).expand_as(bT)
+
+            l_fd, l_sat, frac_fd, frac_sat, frac_G, resid_fd, fd_valid, raw_sat_resid = compute_physics_terms(
+                do_hat_raw, b_last, b_last_mask, chla_for_phys, chla_valid,
+                bT, bTN, bTP, bS, bmT, bmTN, bmTP, H_tensor, k_a_module, alpha, beta, Kn, Kp, Tref)
+
+            l_fd_for_loss, l_sat_for_loss = l_fd, l_sat
+
+            if lambda_mode == "off":
+                lam_fd_use = 0.0
+                lam_sat_use = 0.0
+            elif lambda_mode == "fixed":
+                lam_fd_use = L.lambda_schedule_fixed(phase, epoch, epochs)
+                lam_sat_use = lam_fd_use
+            else:
+                batch_rms_fd = L.masked_rms(resid_fd, fd_valid)
+                batch_rms_sat = L.masked_rms(raw_sat_resid, bmT)
+                rms_ema_fd = L.rms_ema_update(rms_ema_fd, batch_rms_fd)
+                rms_ema_sat = L.rms_ema_update(rms_ema_sat, batch_rms_sat)
+                rms_fd_use = rms_ema_fd if rms_ema_fd is not None else 1.0
+                rms_sat_use = rms_ema_sat if rms_ema_sat is not None else 1.0
+                l_fd_norm = l_fd / (rms_fd_use + 1e-8)
+                l_sat_norm = l_sat / (rms_sat_use + 1e-8)
+
+                if step % L.LAMBDA_UPDATE_EVERY == 0:
+                    shared_params = [p for p in list(model.encoder.parameters()) + list(model.do_head.parameters())
+                                      if p.requires_grad]
+                    grads_data = torch.autograd.grad(l_data, shared_params, retain_graph=True, allow_unused=True)
+                    grads_fd = torch.autograd.grad(l_fd_norm, shared_params, retain_graph=True, allow_unused=True)
+                    grads_sat = torch.autograd.grad(l_sat_norm, shared_params, retain_graph=True, allow_unused=True)
+                    grad_data_max = max((g_.abs().max().item() for g_ in grads_data if g_ is not None), default=0.0)
+                    grad_fd_mean = float(np.mean([g_.abs().mean().item() for g_ in grads_fd if g_ is not None])) \
+                        if any(g_ is not None for g_ in grads_fd) else 0.0
+                    grad_sat_mean = float(np.mean([g_.abs().mean().item() for g_ in grads_sat if g_ is not None])) \
+                        if any(g_ is not None for g_ in grads_sat) else 0.0
+                    lam_fd = L.adaptive_lambda_update(lam_fd, grad_data_max, grad_fd_mean)
+                    lam_sat = L.adaptive_lambda_update(lam_sat, grad_data_max, grad_sat_mean)
+                lam_fd_use, lam_sat_use = lam_fd, lam_sat
+                l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
+
+            loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
+            loss.backward()
+
+            nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+            opt.step(); opt_ka.step()
+            ep_loss += loss.item(); nb += 1
+            viol_epoch.append(L.violation_rate(do_hat_raw, bT, bS))
+            step += 1
+
+        v = float(np.mean(viol_epoch)) if viol_epoch else float("nan")
+        violation_history.append(v)
+        lambda_history.append((lam_fd_use, lam_sat_use))
+        rms_fd_log = rms_ema_fd if rms_ema_fd is not None else float("nan")
+        rms_sat_log = rms_ema_sat if rms_ema_sat is not None else float("nan")
+
+        val_str = ""
+        if do_early_stop:
+            val_losses = []
+            for g in groups:
+                if g.get("val") is not None and g["val"][0].shape[0] > 0:
+                    val_losses.append(_eval_data_loss(model, g["val"], g["edge_feats"], sy_do, sy_chla,
+                                                        g.get("val_cond_t")))
+            val_loss = float(np.sum(val_losses)) if val_losses else float("nan")
+            crit = val_loss
+            improved = crit < best_val - 1e-6
+            if improved:
+                best_val = crit; best_epoch = epoch; epochs_since_improve = 0
+                best_state = {k: v_.detach().clone() for k, v_ in model.state_dict().items()}
+            else:
+                epochs_since_improve += 1
+            val_str = f"  val_loss={val_loss:.4f}  best_val={best_val:.4f}  patience={epochs_since_improve}/{patience}"
+
+        print(f"    {log_prefix}[multigroup][phase {phase}] epoch {epoch+1}/{epochs}  "
+              f"loss={ep_loss/max(nb,1):.4f}  batches={nb}  group_batches={group_counts}  "
+              f"lambda_fd={lam_fd_use:.5f}  lambda_sat={lam_sat_use:.5f}  "
+              f"rms_ema_fd={rms_fd_log:.5f}  rms_ema_sat={rms_sat_log:.5f}  "
+              f"DOsat_violation_rate={v:.4f}{val_str}")
+
+        if do_early_stop and epochs_since_improve >= patience:
+            stopping_epoch = epoch + 1
+            print(f"    {log_prefix}[multigroup][phase {phase}] EARLY STOP at epoch {stopping_epoch} "
+                  f"(no val improvement for {patience} epochs; best epoch {best_epoch+1}, "
+                  f"best_val_loss={best_val:.4f})")
+            break
+    else:
+        stopping_epoch = epochs
+
+    if do_early_stop and best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"    {log_prefix}[multigroup][phase {phase}] restored best weights from epoch "
+              f"{best_epoch+1} (val_loss={best_val:.4f}); ran {stopping_epoch} epoch(s) total")
+
+    stop_info = {
+        "early_stop": do_early_stop,
+        "stopping_epoch": stopping_epoch,
+        "best_epoch": (best_epoch + 1) if best_epoch is not None else None,
+        "best_val_loss": best_val if do_early_stop and best_state is not None else None,
+    }
+    return model, violation_history, lambda_history, stop_info
+
+
 def to_tensors(w, edge_dim):
     return (
         torch.from_numpy(w["X"]).float(), torch.from_numpy(w["M"]).float(),
@@ -1096,38 +1336,28 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
 
     set_seed(args.seed)
     heads = "dual" if args.chla == "on" else "do_only"
-    model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
-                          spatial="off", use_film=(args.cond == "global_cond"), heads=heads,
-                          n_horizons=len(phorizons), dt_cap=args.dt_cap)
-    # Phase 1 has NO spatial structure by design (D4: "Phase 1 learns the
-    # temporal, site-agnostic process") -- spatial is always off in pretrain
-    # regardless of --spatial, which governs phase 2 only. This already
-    # satisfies F1(a) (D10 follow-up): with spatial="off" there is no
-    # StationAttentionGated module at all (model.attn is None), so
-    # pretraining is structurally, unconditionally spatial-free -- no gate
-    # parameter exists to freeze.
-    # (phys_params_pooled/_load_fn computed earlier, alongside the chla
-    # baseline -- reused here unchanged.)
     epochs_p1 = args.max_epochs_p1 if args.early_stop else args.epochs_p1
-    model, viol_hist, lam_hist, stop_info = train_pistnn(
-        model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
-        epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t, lambda_mode=args.lam, chla_mode=args.chla,
-        log_prefix=log_prefix, horizons=phorizons,
-        val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience,
-        do_target=args.do_target, chla_target=args.chla_target)
+    do_multistation = pool_mode and getattr(args, "pool_multistation", False) and args.spatial != "off"
 
-    # --pool-multistation (additive, flag-guarded): continue training the
-    # phase-1 encoder on each NERRS reserve's S>1 panel, with the spatial
-    # operator (args.spatial, e.g. "phys") ACTIVE -- the only place in
-    # phase 1 where spatial structure is not forced "off" (D4 still holds
-    # for every S=1 source above; this is additive continuation training on
-    # top of that, not a change to it). Mirrors finetune_and_evaluate's own
-    # model-construct -> load_state_dict(strict=False) -> train_pistnn
-    # pattern. Reuses the S=1 pool's scalers (sG/sy_do/sy_chla) so DO/Chla
-    # are on the SAME scale as the rest of phase 1 -- no separate fit here.
-    # Flag-off (or no reserve produced >=2 stations): no-op, model/state_dict
-    # returned below is exactly the S=1 pool model, byte-identical.
-    if pool_mode and getattr(args, "pool_multistation", False) and args.spatial != "off":
+    # --pool-multistation (additive, flag-guarded): JOINT training. ONE
+    # model (spatial=args.spatial, ACTIVE), ONE optimizer, ONE loop, in
+    # which the S=1 pool group AND each NERRS reserve's S>1 group are
+    # trained TOGETHER as per-group minibatches (see train_pistnn_multigroup
+    # above; design = per-group batches in one loop, no padding). This
+    # REPLACES the old decoupled "train S=1 pooled model, then continue on
+    # each reserve, then merge state_dicts" pass. Flag-off path below
+    # (do_multistation False) is completely untouched -- same model
+    # construct + train_pistnn call as before, byte-identical.
+    if do_multistation:
+        groups = [{
+            "name": "pool_S1",
+            "edge_feats": torch.from_numpy(edge_feats).float(),
+            "phys_params": phys_params_pooled,
+            "train": train_tensors,
+            "train_cond_t": train_cond_t,
+            "val": val_tensors,
+            "val_cond_t": val_cond_t,
+        }]
         for reserve_name, reserve_ids in NERRS_RESERVES.items():
             ids_here = [sid for sid in reserve_ids if sid in lakes]
             if not ids_here:
@@ -1148,6 +1378,9 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
                           ignore_index=True, sort=False))
 
             X_r_f = np.nan_to_num(w_r["X"], nan=0.0)
+            # Apply the S=1 pool's ALREADY-FITTED scaler (sG) to the reserve
+            # group -- fit ONLY on the pool (no leakage of reserve stats into
+            # the pool fit), consistent scale across every group.
             X_r_s = sG.transform(X_r_f.reshape(-1, X_r_f.shape[-1])).reshape(X_r_f.shape).astype(np.float32)
 
             if args.do_target == "absolute":
@@ -1206,26 +1439,53 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
             val_tensors_r = tuple(t[va_idx_r] for t in tensors_r) if len(va_idx_r) > 0 else None
             val_cond_t_r = cond_t_r[va_idx_r] if (cond_t_r is not None and len(va_idx_r) > 0) else None
 
-            model_r = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
-                                    spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads,
-                                    n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary")
-            model_r.load_state_dict(model.state_dict(), strict=False)
-            model_r.set_gate_frozen(len(stations_r) == 1)
-            print(f"{log_prefix}NERRS reserve {reserve_name}: continuing training with "
-                  f"spatial={args.spatial} active, S={len(stations_r)}")
-            model_r, _, _, _ = train_pistnn(
-                model_r, train_tensors_r, torch.from_numpy(edge_feats_r).float(), sy_do, sy_chla, phys_params_r,
-                epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t_r, lambda_mode=args.lam, chla_mode=args.chla,
-                log_prefix=f"{log_prefix}[NERRS {reserve_name}] ", horizons=phorizons,
-                val_batch=val_tensors_r, val_cond_t=val_cond_t_r, early_stop=args.early_stop,
-                patience=args.patience, do_target=args.do_target, chla_target=args.chla_target)
-            # Merge the reserve-continued encoder/decay/head weights back into the
-            # S=1 pool model's state_dict (strict=False on load above already means
-            # model_r's own dict has every key model has, plus its spatial module's --
-            # so filtering to model's own keys here drops only that spatial-only key).
-            base_keys = set(model.state_dict().keys())
-            merged_sd = {k: v for k, v in model_r.state_dict().items() if k in base_keys}
-            model.load_state_dict(merged_sd, strict=False)
+            groups.append({
+                "name": f"NERRS_{reserve_name}",
+                "edge_feats": torch.from_numpy(edge_feats_r).float(),
+                "phys_params": phys_params_r,
+                "train": train_tensors_r,
+                "train_cond_t": train_cond_t_r,
+                "val": val_tensors_r,
+                "val_cond_t": val_cond_t_r,
+            })
+
+        # ONE model, spatial ACTIVE (args.spatial), covering every group.
+        # body_type="estuary" matches the reserve groups' geometry (the
+        # spatial op's body_type only changes which edge channels it reads
+        # -- e.g. direction dropped for tidal estuaries -- and is harmless
+        # at S=1, where PhysAdvectiveDiffusion is exact identity regardless
+        # of body_type, see test_phys_arm/test_pool_multistation_panel).
+        model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
+                              spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads,
+                              n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary")
+        model.set_gate_frozen(len(groups) <= 1)
+        model, viol_hist, lam_hist, stop_info = train_pistnn_multigroup(
+            model, groups, sy_do, sy_chla, epochs_p1, LR_PRETRAIN, phase=1,
+            lambda_mode=args.lam, chla_mode=args.chla, log_prefix=log_prefix, horizons=phorizons,
+            early_stop=args.early_stop, patience=args.patience, seed=args.seed,
+            do_target=args.do_target, chla_target=args.chla_target)
+        return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
+                "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
+                "stop_info": stop_info}
+
+    model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
+                          spatial="off", use_film=(args.cond == "global_cond"), heads=heads,
+                          n_horizons=len(phorizons), dt_cap=args.dt_cap)
+    # Phase 1 has NO spatial structure by design (D4: "Phase 1 learns the
+    # temporal, site-agnostic process") -- spatial is always off in pretrain
+    # regardless of --spatial, which governs phase 2 only. This already
+    # satisfies F1(a) (D10 follow-up): with spatial="off" there is no
+    # StationAttentionGated module at all (model.attn is None), so
+    # pretraining is structurally, unconditionally spatial-free -- no gate
+    # parameter exists to freeze.
+    # (phys_params_pooled/_load_fn computed earlier, alongside the chla
+    # baseline -- reused here unchanged.)
+    model, viol_hist, lam_hist, stop_info = train_pistnn(
+        model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
+        epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t, lambda_mode=args.lam, chla_mode=args.chla,
+        log_prefix=log_prefix, horizons=phorizons,
+        val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience,
+        do_target=args.do_target, chla_target=args.chla_target)
 
     return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
             "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
