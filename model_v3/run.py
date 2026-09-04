@@ -786,6 +786,70 @@ def to_tensors(w, edge_dim):
 
 
 # ---------------------------------------------------------------------
+# --pool-multistation (additive, flag-guarded): group each NERRS estuary
+# reserve's harmonized single-station pool files into ONE S>1 panel, so
+# --spatial phys (PhysAdvectiveDiffusion) has real neighbor structure to
+# operate on during phase-1 pretraining instead of the S=1-per-source
+# pooling every other pool source keeps unchanged. GLOS obs_* sites are
+# DIFFERENT rivers and stay single-station (not listed here). Coordinates
+# come from the raw NOAA NERRS sampling_stations.csv (latin-1 encoded);
+# station codes there match the pool site_id with the "nerrs_" prefix
+# stripped (e.g. site_id "nerrs_gtmpcwq" -> station code "gtmpcwq").
+# ---------------------------------------------------------------------
+NERRS_RESERVES = {
+    "GTM": ["nerrs_gtmfmwq", "nerrs_gtmpcwq", "nerrs_gtmpiwq", "nerrs_gtmsswq"],
+    "MAR": ["nerrs_marabwq", "nerrs_marcewq", "nerrs_marcwwq", "nerrs_marmbwq", "nerrs_marscwq"],
+    "HEE": ["nerrs_heekkwq", "nerrs_heephwq", "nerrs_heer9wq", "nerrs_heew2wq"],
+}
+NERRS_STATIONS_CSV = POOL_DIR / "raw" / "nerrs" / "noaa-nerrs" / "sampling_stations.csv"
+
+
+def load_nerrs_station_coords(stations_csv=NERRS_STATIONS_CSV):
+    """station code (e.g. "gtmpcwq", the site_id minus its "nerrs_" prefix)
+    -> (lat, lon), read from the raw NOAA NERRS sampling_stations.csv
+    (latin-1 encoded -- see plan). Returns {} if the file is unreadable
+    (graceful degradation, matching build_edge_features_haversine's
+    coords=None fallback)."""
+    try:
+        df = pd.read_csv(stations_csv, encoding="latin-1")
+    except Exception as e:
+        warnings.warn(f"NERRS sampling_stations.csv unreadable ({e}); reserve panels will use "
+                       "trivial (all-zero-distance) edge features.")
+        return {}
+    df.columns = [c.strip() for c in df.columns]
+    df["Station Code"] = df["Station Code"].astype(str).str.strip()
+    return {r["Station Code"]: (float(r["Latitude"]), float(r["Longitude"]))
+            for _, r in df.iterrows()}
+
+
+def build_nerrs_reserve_panel(pool_dir, reserve_site_ids, args, log_prefix):
+    """Load + concatenate a NERRS reserve's harmonized per-station CSVs into
+    ONE dataframe with a `station` column, then build_station_panel_v3 with
+    station_col="station" (S = number of stations that actually loaded).
+    Returns (panel, edge_feats [S,S,2], stations) or None if fewer than 2
+    of the reserve's stations loaded (no S>1 structure to build)."""
+    frames = []
+    for sid in reserve_site_ids:
+        df = D.load_pool_site_v3(pool_dir, sid)
+        if df is None or len(df) < 20:
+            continue
+        df = df.copy()
+        df["station"] = sid.replace("nerrs_", "")
+        frames.append(df)
+    if len(frames) < 2:
+        return None
+    df_all = pd.concat(frames, ignore_index=True, sort=False)
+    panel = D.build_station_panel_v3(df_all, station_col="station", train_frac=0.9)
+    if args.missing == "ffill":
+        panel = D.panel_to_ffill_compat(panel)
+    stations = panel["stations"]
+    coords = load_nerrs_station_coords()
+    edge_feats = D.build_edge_features_haversine(stations, coords)
+    print(f"{log_prefix}NERRS reserve panel: S={len(stations)} stations={stations}")
+    return panel, edge_feats, stations
+
+
+# ---------------------------------------------------------------------
 # Phase 1: pretrain (D8 arms)
 # ---------------------------------------------------------------------
 def pretrain(dd, lakes, args, desc_df, cond_stats, pool_mode=False, partition_map=None):
@@ -877,8 +941,20 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # original paper, not this script's round-1 code, which never used
     # horizon=1 anywhere).
     phorizons = PRETRAIN_HORIZONS[args.pretrain_horizons]
+    # --pool-multistation (additive, flag-guarded): NERRS reserve site_ids
+    # present in `lakes` are pulled OUT of the single-station S=1 loop below
+    # and instead grouped into per-reserve S>1 panels (built after the main
+    # loop, see the block following the S=1 model training below). Flag-off
+    # (or non-pool_mode) path: multistation_site_ids stays empty, every
+    # site_id flows through the S=1 loop exactly as before -- byte-identical.
+    multistation_site_ids = set()
+    if pool_mode and getattr(args, "pool_multistation", False):
+        for reserve_ids in NERRS_RESERVES.values():
+            multistation_site_ids.update(sid for sid in reserve_ids if sid in lakes)
     all_w = []
     for lid in lakes:
+        if lid in multistation_site_ids:
+            continue
         # --pretrain-pool (additive): source pool sites load from the
         # harmonized pool dir instead of all_wq_v3 LF/HF files. Flag-off
         # path (pool_mode False) is unchanged.
@@ -898,12 +974,15 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     if not all_w:
         raise RuntimeError("pretrain: no source lakes produced windows")
 
-    if pool_mode:
+    if pool_mode and getattr(args, "balance", "median") == "median":
         # D8-style balance: oversample (with replacement) so every
         # body_type|thermal partition cell contributes an equal TOTAL
         # window count, instead of letting e.g. estuary|Hot (18521 raw
         # windows) swamp river|Cool (371 raw windows). Local RandomState
         # only -- the global np.random stream is untouched.
+        # --balance off (additive): skip this step, leaving the pooled
+        # windows imbalanced (uniform draw across all raw windows). Default
+        # "median" reproduces the pre-flag behavior byte-identically.
         balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix)
 
     # Pool across lakes (S=1 each) into one batch for the global model.
@@ -1036,6 +1115,118 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         log_prefix=log_prefix, horizons=phorizons,
         val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience,
         do_target=args.do_target, chla_target=args.chla_target)
+
+    # --pool-multistation (additive, flag-guarded): continue training the
+    # phase-1 encoder on each NERRS reserve's S>1 panel, with the spatial
+    # operator (args.spatial, e.g. "phys") ACTIVE -- the only place in
+    # phase 1 where spatial structure is not forced "off" (D4 still holds
+    # for every S=1 source above; this is additive continuation training on
+    # top of that, not a change to it). Mirrors finetune_and_evaluate's own
+    # model-construct -> load_state_dict(strict=False) -> train_pistnn
+    # pattern. Reuses the S=1 pool's scalers (sG/sy_do/sy_chla) so DO/Chla
+    # are on the SAME scale as the rest of phase 1 -- no separate fit here.
+    # Flag-off (or no reserve produced >=2 stations): no-op, model/state_dict
+    # returned below is exactly the S=1 pool model, byte-identical.
+    if pool_mode and getattr(args, "pool_multistation", False) and args.spatial != "off":
+        for reserve_name, reserve_ids in NERRS_RESERVES.items():
+            ids_here = [sid for sid in reserve_ids if sid in lakes]
+            if not ids_here:
+                continue
+            built = build_nerrs_reserve_panel(POOL_DIR, ids_here, args, log_prefix)
+            if built is None:
+                print(f"{log_prefix}NERRS reserve {reserve_name}: <2 stations loaded, "
+                      f"skipped (no S>1 structure)")
+                continue
+            panel_r, edge_feats_r, stations_r = built
+            w_r = D.make_windows_v3(panel_r, D.LOOKBACK, phorizons, window_mode=args.window)
+            if w_r is None:
+                print(f"{log_prefix}NERRS reserve {reserve_name}: <10 windows, skipped")
+                continue
+            phys_params_r = D.get_phys_dict(
+                pd.concat([D.load_pool_site_v3(POOL_DIR, sid) for sid in ids_here
+                           if D.load_pool_site_v3(POOL_DIR, sid) is not None],
+                          ignore_index=True, sort=False))
+
+            X_r_f = np.nan_to_num(w_r["X"], nan=0.0)
+            X_r_s = sG.transform(X_r_f.reshape(-1, X_r_f.shape[-1])).reshape(X_r_f.shape).astype(np.float32)
+
+            if args.do_target == "absolute":
+                y_do_log_r = np.log1p(np.clip(w_r["y_do"], 0, None))
+                y_do_log_s_r = sy_do.transform(y_do_log_r.reshape(-1, 1)).reshape(y_do_log_r.shape).astype(np.float32)
+                do_sat_baseline_r = np.zeros_like(w_r["y_do"], dtype=np.float32)
+            else:
+                do_sat_baseline_r = compute_do_saturation_baseline(
+                    args.do_target,
+                    torch.from_numpy(w_r["seasonal_temp_at_horizon"]).float(),
+                    torch.from_numpy(w_r["median_salinity_at_horizon"]).float(),
+                    torch.from_numpy(w_r["seasonal_departure_climatology"]).float()).numpy().astype(np.float32)
+                y_do_anomaly_r = w_r["y_do"] - do_sat_baseline_r
+                y_do_log_s_r = sy_do.transform(y_do_anomaly_r.reshape(-1, 1)).reshape(y_do_anomaly_r.shape).astype(np.float32)
+            if args.chla_target == "absolute":
+                y_chla_log_r = np.log1p(np.clip(w_r["y_chla"], 0, None))
+                y_chla_log_s_r = sy_chla.transform(y_chla_log_r.reshape(-1, 1)).reshape(y_chla_log_r.shape).astype(np.float32)
+                chla_baseline_r = np.zeros_like(w_r["y_chla"], dtype=np.float32)
+            else:
+                chla_baseline_r = compute_chla_baseline(
+                    args.chla_target,
+                    torch.from_numpy(w_r["seasonal_chla_at_horizon"]).float(),
+                    torch.from_numpy(w_r["seasonal_tn_at_horizon"]).float(),
+                    torch.from_numpy(w_r["seasonal_tp_at_horizon"]).float(),
+                    torch.from_numpy(w_r["seasonal_temp_at_horizon"]).float(),
+                    phys_params_r).numpy().astype(np.float32)
+                y_chla_anomaly_r = w_r["y_chla"] - chla_baseline_r
+                y_chla_log_s_r = sy_chla.transform(y_chla_anomaly_r.reshape(-1, 1)).reshape(y_chla_anomaly_r.shape).astype(np.float32)
+
+            cond_t_r = None
+            if args.cond == "global_cond":
+                # Per-station cond vector (each reserve station is its own
+                # site_id/row in desc_df, same as the S=1 pool loop above --
+                # NOT one vector broadcast across all stations).
+                stat_to_sid = {sid.replace("nerrs_", ""): sid for sid in ids_here}
+                cond_per_station = np.stack(
+                    [D.cond_vector_for_site(desc_df, stat_to_sid.get(s, s), cond_stats) for s in stations_r],
+                    axis=0).astype(np.float32)  # [S, cond_dim]
+                cond_arr_r = np.tile(cond_per_station[None, :, :], (w_r["X"].shape[0], 1, 1)).astype(np.float32)
+                cond_t_r = torch.from_numpy(cond_arr_r).float()
+
+            packed_r = {"X": X_r_s, "M": w_r["M"], "dt": w_r["dt"], "clim": w_r["clim"],
+                        "day_sin": w_r["day_sin"], "day_cos": w_r["day_cos"], "station_mask": w_r["station_mask"],
+                        "y_do_log_s": y_do_log_s_r, "m_do": w_r["m_do"],
+                        "y_chla_log_s": y_chla_log_s_r, "m_chla": w_r["m_chla"],
+                        "phys_T": w_r["phys_T"], "phys_TN": w_r["phys_TN"], "phys_TP": w_r["phys_TP"],
+                        "phys_S": w_r["phys_S"], "m_T": w_r["m_T"], "m_TN": w_r["m_TN"], "m_TP": w_r["m_TP"],
+                        "do_last_obs": w_r["do_last_obs"], "do_last_mask": w_r["do_last_mask"],
+                        "do_saturation_baseline": do_sat_baseline_r, "chla_baseline": chla_baseline_r}
+            tensors_r = to_tensors(packed_r, edge_dim=2)
+            n_r = tensors_r[0].shape[0]
+            eff_val_frac_r = args.val_frac if args.early_stop else 0.0
+            tr_idx_r, va_idx_r = pool_val_split(n_r, eff_val_frac_r, args.seed)
+            train_tensors_r = tuple(t[tr_idx_r] for t in tensors_r)
+            train_cond_t_r = cond_t_r[tr_idx_r] if cond_t_r is not None else None
+            val_tensors_r = tuple(t[va_idx_r] for t in tensors_r) if len(va_idx_r) > 0 else None
+            val_cond_t_r = cond_t_r[va_idx_r] if (cond_t_r is not None and len(va_idx_r) > 0) else None
+
+            model_r = PISTNN_ST_v3(n_dyn_channels=D.N_DYN, cond_dim=D.COND_DIM, edge_dim=2,
+                                    spatial=args.spatial, use_film=(args.cond == "global_cond"), heads=heads,
+                                    n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary")
+            model_r.load_state_dict(model.state_dict(), strict=False)
+            model_r.set_gate_frozen(len(stations_r) == 1)
+            print(f"{log_prefix}NERRS reserve {reserve_name}: continuing training with "
+                  f"spatial={args.spatial} active, S={len(stations_r)}")
+            model_r, _, _, _ = train_pistnn(
+                model_r, train_tensors_r, torch.from_numpy(edge_feats_r).float(), sy_do, sy_chla, phys_params_r,
+                epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t_r, lambda_mode=args.lam, chla_mode=args.chla,
+                log_prefix=f"{log_prefix}[NERRS {reserve_name}] ", horizons=phorizons,
+                val_batch=val_tensors_r, val_cond_t=val_cond_t_r, early_stop=args.early_stop,
+                patience=args.patience, do_target=args.do_target, chla_target=args.chla_target)
+            # Merge the reserve-continued encoder/decay/head weights back into the
+            # S=1 pool model's state_dict (strict=False on load above already means
+            # model_r's own dict has every key model has, plus its spatial module's --
+            # so filtering to model's own keys here drops only that spatial-only key).
+            base_keys = set(model.state_dict().keys())
+            merged_sd = {k: v for k, v in model_r.state_dict().items() if k in base_keys}
+            model.load_state_dict(merged_sd, strict=False)
+
     return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
             "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
             "stop_info": stop_info}
@@ -1399,6 +1590,18 @@ def parse_args():
     # Fine-tune targets are unaffected. Default False = byte-identical to
     # the flag-off path.
     ap.add_argument("--pretrain-pool", dest="pretrain_pool", action="store_true", default=False)
+    # Additive, guarded: on/off switch for the D8-style median-balance
+    # oversample step (balance_pool_windows) applied to --pretrain-pool
+    # windows. Default "median" = current behavior, byte-identical.
+    # "off" skips the balancer entirely, leaving the pooled windows
+    # imbalanced (uniform draw across all raw windows).
+    ap.add_argument("--balance", choices=["median", "off"], default="median")
+    # Additive, guarded: group each NERRS estuary reserve's harmonized
+    # single-station files into ONE S>1 panel during --pretrain-pool, so
+    # the spatial operator (--spatial phys) has real neighbor structure to
+    # operate on in phase 1. Default False = every pool source stays S=1,
+    # byte-identical to before. No effect without --pretrain-pool.
+    ap.add_argument("--pool-multistation", dest="pool_multistation", action="store_true", default=False)
     return ap.parse_args()
 
 
@@ -1449,6 +1652,16 @@ if __name__ == "__main__":
             # to a few sites so --smoke stays fast.
             all_pool_ids, pool_partition_map = D.load_pool_roster(POOL_DIR)
             lakes = all_pool_ids[:3]
+            # --pool-multistation smoke (additive): the default 3-site smoke
+            # roster (all_pool_ids[:3]) is just the first 3 alphabetical pool
+            # ids and may not cover a whole NERRS reserve. Add the GTM
+            # reserve's 4 station ids (deduplicated) so the S>1 panel path
+            # has something to build and the smoke run actually exercises
+            # it. No effect without --pool-multistation.
+            if args.pool_multistation:
+                for sid in NERRS_RESERVES["GTM"]:
+                    if sid not in lakes:
+                        lakes.append(sid)
         desc_df = D.load_site_descriptors(POOL_DIR / "site_descriptors_pool_v1.csv")
         cond_stats = D.fit_cond_stats(desc_df, lakes)
     else:
