@@ -1132,14 +1132,32 @@ _CAT_KEYS = ["X", "M", "dt", "clim", "day_sin", "day_cos", "station_mask",
              "seasonal_chla_at_horizon", "seasonal_tn_at_horizon", "seasonal_tp_at_horizon"]
 
 
-def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-global] "):
+# Binary/mask per-window keys (0/1 "is this entry real" indicators). A
+# SMOTE-synthesized window's mask must be the elementwise AND of its two
+# parents (real ONLY where BOTH parents are real) -- never fabricate a
+# "real" flag by interpolating a mask value to something in (0, 1).
+_MASK_KEYS = {"M", "m_do", "m_chla", "m_T", "m_TN", "m_TP", "station_mask", "do_last_mask"}
+
+
+def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-global] ", mode="median"):
     """Resample (LOCAL RandomState only -- never the global np.random stream)
     so every partition cell (partition_map[lid]) contributes an equal TOTAL
-    window count = the MEDIAN cell size: cells above it are SUBSAMPLED down,
-    cells below are OVERSAMPLED up (with replacement). Median (not max) keeps
-    thin-cell duplication modest and epochs small. Mutates each w in all_w in
-    place (per-window arrays in _CAT_KEYS); logs per-cell counts before/after.
-    No-op if all_w is empty.
+    window count = the MEDIAN cell size: cells above it are SUBSAMPLED down
+    (identical for every mode); cells below are OVERSAMPLED up.
+
+    mode="median" (default, byte-identical to pre-flag behavior): oversample
+    by copying real windows with replacement.
+
+    mode="smote": oversample by SYNTHESIZING new windows via SMOTE-style kNN
+    interpolation between two real windows of the same cell (TSER,
+    arXiv:2404.18537), instead of duplicating real ones. Falls back to the
+    copy path for any cell with fewer than 2 real windows (can't interpolate
+    a single window).
+
+    mode="off" is handled by the caller (this function is simply not called).
+
+    Mutates each w in all_w in place (per-window arrays in _CAT_KEYS); logs
+    per-cell counts before/after. No-op if all_w is empty.
     """
     from collections import defaultdict
     cells = defaultdict(list)
@@ -1157,6 +1175,11 @@ def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-globa
         pool_n = int(offsets[-1])
         if pool_n == 0:
             continue
+        if mode == "smote" and target > pool_n:
+            n_synth = target - pool_n
+            _smote_oversample_cell(ws, offsets, pool_n, n_synth, rng_bal,
+                                    cell, log_prefix)
+            continue
         # draw exactly `target` rows across this cell's sites (replace when
         # target > pool_n = oversample; else subsample without replacement),
         # then REBUILD each site's arrays to only its selected rows.
@@ -1169,6 +1192,77 @@ def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-globa
                     w[key] = w[key][row_local]
     counts_after = {c: sum(w["X"].shape[0] for w in ws) for c, ws in cells.items()}
     print(f"{log_prefix}pool balance -- per-cell window counts AFTER:  {counts_after}")
+
+
+def _smote_oversample_cell(ws, offsets, pool_n, n_synth, rng_bal, cell, log_prefix):
+    """In-place: append `n_synth` SMOTE-interpolated windows across this
+    cell's sites `ws` (flat pool index space defined by `offsets`). Each
+    synthesized window is appended to its BASE window's own site (the site
+    that owns parent `a`), since `lake_id` is per-site metadata used to tile
+    the FiLM cond vector for that site's whole window array -- a synthesized
+    row must live under its base window's lake_id, not an arbitrary site's.
+    Falls back to copy-with-replacement if pool_n < 2 (can't interpolate a
+    single window).
+    """
+    if pool_n < 2:
+        picks = rng_bal.choice(pool_n, size=n_synth, replace=True)
+        site_of_pick = np.searchsorted(offsets, picks, side="right") - 1
+        for si, w in enumerate(ws):
+            row_local = picks[site_of_pick == si] - offsets[si]
+            if row_local.size == 0:
+                continue
+            for key in _CAT_KEYS:
+                if key in w:
+                    w[key] = np.concatenate([w[key], w[key][row_local]], axis=0)
+        print(f"{log_prefix}  [smote] cell={cell}: pool_n={pool_n} < 2, "
+              f"fell back to copy-with-replacement for {n_synth} synthetic window(s)")
+        return
+
+    from sklearn.neighbors import NearestNeighbors
+    # Build a flat feature matrix (one row per pooled window) for kNN, using
+    # each window's flattened X array (nan_to_num'd) -- shape [pool_n, S*L*C].
+    keys_present = [k for k in _CAT_KEYS if k in ws[0]]
+    feat = np.concatenate([np.nan_to_num(w["X"], nan=0.0).reshape(w["X"].shape[0], -1)
+                            for w in ws], axis=0)
+    k = min(5, pool_n - 1)
+    nn = NearestNeighbors(n_neighbors=k + 1).fit(feat)  # +1: includes self
+    _, nbr_idx = nn.kneighbors(feat)
+
+    def get_row(flat_idx, key):
+        si = int(np.searchsorted(offsets, flat_idx, side="right") - 1)
+        return ws[si][key][flat_idx - offsets[si]]
+
+    # Bucket synthesized rows by the base window's OWNING SITE index, so each
+    # row is appended to the site array that carries its base window's
+    # lake_id (needed for correct FiLM cond-vector tiling downstream).
+    synth_by_site = {si: {k_: [] for k_ in keys_present} for si in range(len(ws))}
+    for _ in range(n_synth):
+        a = int(rng_bal.randint(0, pool_n))
+        # neighbours of a, excluding a itself
+        cand = [j for j in nbr_idx[a] if j != a]
+        if not cand:
+            cand = [j for j in range(pool_n) if j != a]
+        b = int(cand[rng_bal.randint(0, len(cand))])
+        gap = float(rng_bal.uniform(0.0, 1.0))
+        a_site = int(np.searchsorted(offsets, a, side="right") - 1)
+        for key in keys_present:
+            va = get_row(a, key)
+            vb = get_row(b, key)
+            if key in _MASK_KEYS:
+                synth_by_site[a_site][key].append(np.minimum(va, vb))
+            else:
+                synth_by_site[a_site][key].append(va + gap * (vb - va))
+
+    for si, w in enumerate(ws):
+        rows = synth_by_site[si]
+        if not rows[keys_present[0]]:
+            continue
+        for key in keys_present:
+            new_rows = np.stack(rows[key], axis=0).astype(w[key].dtype)
+            w[key] = np.concatenate([w[key], new_rows], axis=0)
+    n_real = pool_n
+    print(f"{log_prefix}  [smote] cell={cell}: n_real={n_real}, n_synth={n_synth}, "
+          f"k={k} (min(5, pool_n-1))")
 
 
 def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
@@ -1214,16 +1308,20 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     if not all_w:
         raise RuntimeError("pretrain: no source lakes produced windows")
 
-    if pool_mode and getattr(args, "balance", "median") == "median":
-        # D8-style balance: oversample (with replacement) so every
-        # body_type|thermal partition cell contributes an equal TOTAL
-        # window count, instead of letting e.g. estuary|Hot (18521 raw
-        # windows) swamp river|Cool (371 raw windows). Local RandomState
-        # only -- the global np.random stream is untouched.
+    if pool_mode and getattr(args, "balance", "median") in ("median", "smote"):
+        # D8-style balance: oversample so every body_type|thermal partition
+        # cell contributes an equal TOTAL window count, instead of letting
+        # e.g. estuary|Hot (18521 raw windows) swamp river|Cool (371 raw
+        # windows). Local RandomState only -- the global np.random stream
+        # is untouched.
         # --balance off (additive): skip this step, leaving the pooled
         # windows imbalanced (uniform draw across all raw windows). Default
         # "median" reproduces the pre-flag behavior byte-identically.
-        balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix)
+        # --balance smote (additive): same big-cell subsample; thin-cell
+        # oversample synthesizes new windows via kNN interpolation instead
+        # of copying real ones with replacement.
+        balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix,
+                              mode=getattr(args, "balance", "median"))
 
     # Pool across lakes (S=1 each) into one batch for the global model.
     def cat(key):
@@ -1855,7 +1953,7 @@ def parse_args():
     # windows. Default "median" = current behavior, byte-identical.
     # "off" skips the balancer entirely, leaving the pooled windows
     # imbalanced (uniform draw across all raw windows).
-    ap.add_argument("--balance", choices=["median", "off"], default="median")
+    ap.add_argument("--balance", choices=["median", "off", "smote"], default="median")
     # Additive, guarded: group each NERRS estuary reserve's harmonized
     # single-station files into ONE S>1 panel during --pretrain-pool, so
     # the spatial operator (--spatial phys) has real neighbor structure to
