@@ -2627,6 +2627,9 @@ def parse_args():
     # operate on in phase 1. Default False = every pool source stays S=1,
     # byte-identical to before. No effect without --pretrain-pool.
     ap.add_argument("--pool-multistation", dest="pool_multistation", action="store_true", default=False)
+    # per_split (test-fit scaler) and window_mean (H-day mean target) reproduce the
+    # rejected manuscript only; refuse them unless explicitly requested.
+    ap.add_argument("--allow-rejected-modes", dest="allow_rejected_modes", action="store_true", default=False)
     return ap.parse_args()
 
 
@@ -2643,6 +2646,10 @@ if __name__ == "__main__":
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
     DO_TARGET_MODE = args.do_target
+    if (args.scale_mode == "per_split" or args.target_mode == "window_mean") and not args.allow_rejected_modes:
+        raise SystemExit("--scale-mode per_split / --target-mode window_mean are the rejected manuscript's "
+                         "methods (test-fit scaler leak; H-day mean target). Pass --allow-rejected-modes "
+                         "only to reproduce old results.")
     if args.persist_skip == "on" and getattr(args, "pool_multistation", False):
         raise SystemExit("--persist-skip is not wired into --pool-multistation training")
     LR_PRETRAIN = args.lr_p1
