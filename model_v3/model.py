@@ -37,6 +37,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 import torch.nn.functional as F
 
 HIDDEN_DIM = 64
@@ -48,6 +49,32 @@ N_HORIZONS = 2
 _SOFTPLUS_INV_0_1 = math.log(math.expm1(0.1))
 _SOFTPLUS_INV_DECAY_INIT = math.log(math.expm1(0.1))  # gamma decay rate init ~0.1/day, per plan
 LOOKBACK_DEFAULT = 14
+
+
+def window_interp_nomask(x, m, clim):
+    """--missing interp: standard 'fill the gaps, no gap marker' input.
+    Linear interpolation between real values INSIDE each lookback window only
+    (all window days are <= the anchor, so nothing from the forecast period is
+    used). Leading gaps take the first real value, trailing gaps the last real
+    value, an all-missing channel takes climatology. Returns
+    concat([x_filled, ones, zeros]) so the width matches DecayInput's output
+    but the model is told every value is real and fresh."""
+    B, S, L, C = x.shape
+    idx = torch.arange(L, device=x.device, dtype=x.dtype).view(1, 1, L, 1).expand(B, S, L, C)
+    real = m > 0
+    prev_i, _ = torch.cummax(torch.where(real, idx, torch.full_like(idx, -1.0)), dim=2)
+    nxt_rev, _ = torch.cummin(torch.flip(torch.where(real, idx, torch.full_like(idx, float(L))), dims=[2]), dim=2)
+    next_i = torch.flip(nxt_rev, dims=[2])
+    has_prev = prev_i >= 0; has_next = next_i < L
+    xp = torch.gather(x, 2, prev_i.clamp(min=0).long())
+    xn = torch.gather(x, 2, next_i.clamp(max=L - 1).long())
+    span = (next_i - prev_i).clamp(min=1.0)
+    w = (idx - prev_i) / span
+    both = xp + w * (xn - xp)
+    filled = torch.where(has_prev & has_next, both,
+             torch.where(has_prev, xp, torch.where(has_next, xn, clim)))
+    filled = torch.where(real, x, filled)
+    return torch.cat([filled, torch.ones_like(m), torch.zeros_like(m)], dim=-1)
 
 
 class DecayInput(nn.Module):
@@ -117,16 +144,115 @@ class TemporalEncoder(nn.Module):
     caller.
     """
 
-    def __init__(self, d_in, hidden=HIDDEN_DIM):
+    def __init__(self, d_in, hidden=HIDDEN_DIM, n_layers=2, dropout=0.0):
         super().__init__()
-        self.gru = nn.GRU(d_in, hidden, num_layers=2, batch_first=True, bidirectional=True)
+        self.gru = nn.GRU(d_in, hidden, num_layers=n_layers, batch_first=True, bidirectional=True,
+                          dropout=dropout if n_layers > 1 else 0.0)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else None
         self.ln = nn.LayerNorm(hidden * 2)
 
     def forward(self, x):
         self.gru.flatten_parameters()
         _, h = self.gru(x)
         out = torch.cat((h[-2], h[-1]), dim=1)
-        return self.ln(out)
+        out = self.ln(out)
+        if self.drop is not None:
+            out = self.drop(out)
+        return out
+
+    def forward_tail(self, x, tail):
+        """--raf prepend: run the GRU over the full (prepended) sequence but
+        read the state off the LAST `tail` steps only. Forward half = output
+        at the final step (has seen context + window); backward half = output
+        at the first of the last `tail` steps (its backward pass has seen the
+        window only). With tail == x.shape[1] this equals forward() exactly."""
+        self.gru.flatten_parameters()
+        out, _ = self.gru(x)
+        out = out[:, -tail:, :]
+        hs = self.gru.hidden_size
+        h = self.ln(torch.cat((out[:, -1, :hs], out[:, 0, hs:]), dim=1))
+        if self.drop is not None:
+            h = self.drop(h)
+        return h
+
+
+class TransformerTemporalEncoder(nn.Module):
+    """Self-attention temporal encoder (--encoder transformer). Same contract as
+    TemporalEncoder: [B*S, L, d_in] -> [B*S, d_model]. Learned positional
+    embedding, pre-norm TransformerEncoder, mean-pool over time, LayerNorm."""
+
+    def __init__(self, d_in, d_model=256, n_layers=4, nhead=4, dropout=0.0, max_len=64):
+        super().__init__()
+        self.d_model = d_model
+        self.input_proj = nn.Linear(d_in, d_model)
+        self.pos_enc = nn.Embedding(max_len, d_model)
+        layer = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward=d_model * 4, dropout=dropout,
+                                           batch_first=True, norm_first=True)
+        self.transformer = nn.TransformerEncoder(layer, num_layers=n_layers, enable_nested_tensor=False)
+        self.ln = nn.LayerNorm(d_model)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else None
+
+    def _encode(self, x):
+        T = x.shape[1]
+        pos = torch.arange(T, device=x.device)
+        return self.transformer(self.input_proj(x) + self.pos_enc(pos).unsqueeze(0))
+
+    def _finish(self, h):
+        h = self.ln(h)
+        if self.drop is not None:
+            h = self.drop(h)
+        return h
+
+    def forward(self, x):
+        return self._finish(self._encode(x).mean(dim=1))
+
+    def forward_tail(self, x, tail):
+        """--raf prepend: encode the full sequence, pool the LAST `tail` steps."""
+        return self._finish(self._encode(x)[:, -tail:, :].mean(dim=1))
+
+
+class PatchTSTEncoder(nn.Module):
+    """PatchTST-style encoder (Nie et al., ICLR 2023; --encoder patchtst).
+    Non-overlapping patches of `patch_size` steps (flattened over channels) ->
+    Linear -> learned patch positions -> TransformerEncoder -> mean-pool ->
+    LayerNorm. If T is not divisible by patch_size the OLDEST remainder steps
+    are dropped. Contract: [B*S, T, d_in] -> [B*S, d_model]."""
+
+    def __init__(self, d_in, d_model=256, patch_size=7, n_layers=4, nhead=4, dropout=0.0, max_patches=16):
+        super().__init__()
+        self.d_model = d_model
+        self.patch_size = patch_size
+        self.patch_proj = nn.Linear(patch_size * d_in, d_model)
+        self.pos_enc = nn.Embedding(max_patches, d_model)
+        layer = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward=d_model * 4, dropout=dropout,
+                                           batch_first=True, norm_first=True)
+        self.transformer = nn.TransformerEncoder(layer, num_layers=n_layers, enable_nested_tensor=False)
+        self.ln = nn.LayerNorm(d_model)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else None
+
+    def _encode(self, x):
+        N, T, D = x.shape
+        P = self.patch_size
+        n_p = T // P
+        assert n_p >= 1, f"input length {T} < patch_size {P}"
+        x = x[:, T - n_p * P:, :].reshape(N, n_p, P * D)
+        pos = torch.arange(n_p, device=x.device)
+        return self.transformer(self.patch_proj(x) + self.pos_enc(pos).unsqueeze(0))
+
+    def _finish(self, h):
+        h = self.ln(h)
+        if self.drop is not None:
+            h = self.drop(h)
+        return h
+
+    def forward(self, x):
+        return self._finish(self._encode(x).mean(dim=1))
+
+    def forward_tail(self, x, tail):
+        """--raf prepend: patch the full sequence, pool the last ceil(tail/P) patches."""
+        out = self._encode(x)
+        k = min(out.shape[1], -(-tail // self.patch_size))
+        return self._finish(out[:, -k:, :].mean(dim=1))
 
 
 class StationAttentionGated(nn.Module):
@@ -394,6 +520,161 @@ class PhysAdvectiveDiffusion(nn.Module):
         return h_new, w
 
 
+HYBRIDGRAPH_N_MAX = 128
+HYBRIDGRAPH_D_CTX = 16
+
+
+class HybridGraphContext(nn.Module):
+    """`--spatial hybridgraph` (reviewer Point 3, EAAI rejection: "no
+    coordinates, no adjacency matrix, no graph, no station embeddings").
+    A cross-SITE similarity graph over site/station NODES -- NOT an
+    S-dimension coupling operator like StationAttentionGated/DirectedFlow*
+    (those saw a characterized-null neighbour signal, S=1 at pretraining,
+    and a zero-init gate that sat inert; see SPATIAL_MODULE_DESIGN.md /
+    handoff-plan.md for the full rationale). This module instead builds a
+    context vector per site that trains at pretraining (every source-pool
+    node has kNN similarity neighbours) and is UNGATED / always active --
+    no zero-init gate, the recorded failure mode.
+
+    Node features [N, F] (descriptor + morphology + geo + harmonic annual-
+    cycle coefficients, built by data.build_roster_node_features) are
+    combined with a learned per-node nn.Embedding(N_max, d_ctx) (N_max is a
+    fixed capacity so the SAME module can be state_dict-transferred from
+    pretraining -- source pool only -- into fine-tuning -- pool + one
+    target's nodes -- without resizing any parameter). The mixing
+    adjacency is A = sigmoid(self.alpha) * A_phys + (1 - sigmoid(self.alpha))
+    * A_sim, row-normalized with self-loops added; self.alpha is a
+    learnable scalar (init 0.0, i.e. alpha=0.5 mix at init) and is
+    reported (run.py logs it). A_phys is 0 across two different sources
+    (physical edges only make sense within one water body/network) while
+    A_sim (kNN cosine, k=3, symmetrized -- data.build_roster_adjacency)
+    guarantees every node has neighbours regardless of source, which is
+    exactly the fix for the S=1-at-pretraining problem the other spatial
+    arms could not escape.
+
+    `n_layers` GCN-style layers (A @ h, then a linear + ReLU) turn the
+    per-node representation into ctx_static [N, d_ctx]. A season head then
+    concatenates the window's day_sin/day_cos onto the node's static
+    context and passes it through a small MLP -> ctx_win, so the SAME
+    node's context varies through the year (v1: static A, per-window
+    season modulation only -- see the v2 note in run.py on adaptive A_sim,
+    NOT built this round).
+
+    `node_idx` may be [B] (one node per window, S=1 pretraining panels) or
+    [B, S] (one node PER STATION in a multi-station fine-tune window, e.g.
+    GA's 24 stations are 24 distinct graph nodes) -- this generalizes the
+    plan's `windows_to_node_idx(...) -> [B]` shorthand to the S>1 case,
+    since a GA/Ohio fine-tune window has S different nodes, not one; at
+    S=1 the two are numerically identical after the model's own broadcast.
+    day_sin/day_cos must be the same shape as node_idx.
+
+    The roster (node_feats/A_phys/A_sim) is injected via `set_roster` after
+    construction (run.py builds it once for pretraining -- source pool
+    only -- and again for each fine-tune target -- pool + that target's
+    nodes, source rows frozen/no-grad -- see run.py). Buffers are
+    non-persistent (not saved in state_dict): the roster is a run.py-time
+    concern, while the learned node_mlp/embedding/GCN/season-head/alpha
+    weights ARE saved and transfer from pretrain into fine-tune exactly
+    like every other submodule.
+    """
+
+    def __init__(self, n_features, n_nodes_max=HYBRIDGRAPH_N_MAX, d_ctx=HYBRIDGRAPH_D_CTX, n_layers=1,
+                 ctx_init=None, ctx_norm=False):
+        super().__init__()
+        self.n_features = n_features
+        self.n_nodes_max = n_nodes_max
+        self.d_ctx = d_ctx
+        self.node_mlp = nn.Sequential(nn.Linear(n_features, d_ctx), nn.ReLU())
+        self.embedding = nn.Embedding(n_nodes_max, d_ctx)
+        self.alpha = nn.Parameter(torch.tensor(0.0))  # sigmoid(alpha) mixes A_phys/A_sim; NO zero-init gate
+        self.gcn_layers = nn.ModuleList([nn.Linear(d_ctx, d_ctx) for _ in range(n_layers)])
+        self.season_head = nn.Sequential(nn.Linear(d_ctx + 2, d_ctx), nn.ReLU(), nn.Linear(d_ctx, d_ctx))
+        # Mechanism test (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT round 2): bound the
+        # context's variance/magnitude before it reaches FiLM. ctx_norm -> LayerNorm
+        # over d_ctx; ctx_init -> a LEARNABLE scalar multiplier starting at ctx_init
+        # (small NON-zero, e.g. 0.1 -- a zero-init gate is the recorded failure mode
+        # and is deliberately not offered). Both None/False by default -> this block
+        # is absent and the module is byte-identical to the round-2 build.
+        self.ctx_norm = nn.LayerNorm(d_ctx) if ctx_norm else None
+        self.ctx_scale = nn.Parameter(torch.tensor(float(ctx_init))) if ctx_init is not None else None
+        # Roster buffers: sized to n_nodes_max so a fine-tune roster (more
+        # nodes than pretrain) never needs to reallocate a parameter --
+        # only the ACTIVE n_nodes rows (self.n_nodes) participate; the rest
+        # stay at their construction-time zero fill and are never indexed.
+        self.register_buffer("node_feats", torch.zeros(n_nodes_max, n_features), persistent=False)
+        self.register_buffer("A_phys", torch.zeros(n_nodes_max, n_nodes_max), persistent=False)
+        self.register_buffer("A_sim", torch.zeros(n_nodes_max, n_nodes_max), persistent=False)
+        self.register_buffer("frozen_mask", torch.zeros(n_nodes_max, dtype=torch.bool), persistent=False)
+        self.n_nodes = 0  # set by set_roster; 0 until a roster is loaded
+
+    def set_roster(self, node_feats, A_phys, A_sim, frozen_mask=None):
+        """node_feats [N,F], A_phys/A_sim [N,N], N <= n_nodes_max. Called by
+        run.py once per phase (pretrain: source pool only; fine-tune: pool
+        + this target's nodes -- a FRESH call each fine-tune target, same
+        pattern as run.py always constructing a fresh PISTNN_ST_v3).
+
+        frozen_mask [N] bool, optional: leakage rule (handoff-plan.md
+        decision 8) -- at fine-tune time, source-pool node ROWS are frozen
+        (detached from the graph, see static_context) so a target's labels
+        never update the pretrained source context; target row(s) stay
+        trainable. None (pretrain; every node is source) -> nothing frozen."""
+        n = node_feats.shape[0]
+        assert n <= self.n_nodes_max, f"roster has {n} nodes > n_nodes_max={self.n_nodes_max}"
+        assert node_feats.shape[1] == self.n_features
+        device = self.embedding.weight.device
+        self.node_feats.zero_(); self.A_phys.zero_(); self.A_sim.zero_(); self.frozen_mask.zero_()
+        self.node_feats[:n] = node_feats.to(device=device, dtype=self.node_feats.dtype)
+        self.A_phys[:n, :n] = A_phys.to(device=device, dtype=self.A_phys.dtype)
+        self.A_sim[:n, :n] = A_sim.to(device=device, dtype=self.A_sim.dtype)
+        if frozen_mask is not None:
+            self.frozen_mask[:n] = torch.as_tensor(frozen_mask, dtype=torch.bool, device=device)
+        self.n_nodes = n
+
+    def mixed_adjacency(self):
+        """A = sigmoid(alpha)*A_phys + (1-sigmoid(alpha))*A_sim, row-
+        normalized with self-loops, restricted to the active n_nodes rows.
+        Exposed for tests (row-sum-to-1 / alpha checks)."""
+        n = self.n_nodes
+        a = torch.sigmoid(self.alpha)
+        A = a * self.A_phys[:n, :n] + (1.0 - a) * self.A_sim[:n, :n]
+        A = A + torch.eye(n, device=A.device, dtype=A.dtype)
+        row = A.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        return A / row
+
+    def static_context(self):
+        """ctx_static [n_nodes, d_ctx] -- node_mlp(features) + learned
+        embedding, propagated through the mixed-adjacency GCN layers."""
+        n = self.n_nodes
+        node_ids = torch.arange(n, device=self.node_feats.device)
+        h = self.node_mlp(self.node_feats[:n]) + self.embedding(node_ids)
+        fm = self.frozen_mask[:n]
+        if fm.any():
+            # Fine-tune leakage rule: frozen (source) rows are detached
+            # BEFORE the GCN mixing -- their VALUES still flow forward into
+            # a target node's aggregated context (source -> target one-way
+            # read), but no gradient flows back into their own embedding/
+            # node_mlp parameters, so a target's labels never update the
+            # pretrained source context.
+            h = torch.where(fm.unsqueeze(-1), h.detach(), h)
+        A = self.mixed_adjacency()
+        for layer in self.gcn_layers:
+            h = torch.relu(layer(A @ h))
+        return h
+
+    def forward(self, node_idx, day_sin, day_cos):
+        """node_idx/day_sin/day_cos: any matching shape (typically [B] or
+        [B,S]). Returns ctx_win with an extra trailing d_ctx dim."""
+        ctx_static = self.static_context()          # [n_nodes, d_ctx]
+        ctx_node = ctx_static[node_idx]              # [..., d_ctx]
+        season_in = torch.cat([ctx_node, day_sin.unsqueeze(-1), day_cos.unsqueeze(-1)], dim=-1)
+        out = self.season_head(season_in)             # [..., d_ctx]
+        if self.ctx_norm is not None:
+            out = self.ctx_norm(out)
+        if self.ctx_scale is not None:
+            out = out * self.ctx_scale
+        return out
+
+
 class FiLMConditioning(nn.Module):
     """D8: static per-site conditioning vector -> per-site (scale, shift)
     applied to the encoder output h. scale = 1 + tanh(Ws), shift = Wb, both
@@ -453,13 +734,22 @@ class PISTNN_ST_v3(nn.Module):
     heads: "dual" | "do_only" (chla_head is None).
     """
 
-    def __init__(self, n_dyn_channels, cond_dim=8, hidden=HIDDEN_DIM, d_model=D_MODEL,
+    def __init__(self, n_dyn_channels, cond_dim=8, hidden=HIDDEN_DIM, d_model=None,
                  n_heads=N_HEADS, edge_dim=2, edge_hidden=EDGE_HIDDEN, n_horizons=N_HORIZONS,
                  lookback=LOOKBACK_DEFAULT, spatial="gated", use_film=False, heads="dual",
-                 dt_cap=None, body_type=None, spatial_gate_init=0.0):
+                 dt_cap=None, body_type=None, spatial_gate_init=0.0, n_gru_layers=2, dropout=0.0, graph_node_features=1,
+                 graph_ctx_init=None, graph_ctx_norm=False, cond_as_input=False, raf_mode="off",
+                 encoder_type="gru", patch_size=7, persist_skip=False, input_mode="d9"):
         super().__init__()
-        assert spatial in ("off", "gated", "flow", "flowfree", "phys")
+        assert encoder_type in ("gru", "transformer", "patchtst")
+        self.encoder_type = encoder_type
+        if d_model is None:
+            # bidirectional GRU doubles the width; transformer/patchtst: hidden IS d_model
+            d_model = hidden * 2 if encoder_type == "gru" else hidden
+        assert spatial in ("off", "gated", "flow", "flowfree", "phys", "hybridgraph")
         assert heads in ("dual", "do_only")
+        assert raf_mode in ("off", "channels", "prepend", "dual")
+        self.raf_mode = raf_mode
         self.spatial = spatial
         self.body_type = body_type
         self.use_film = use_film
@@ -468,8 +758,34 @@ class PISTNN_ST_v3(nn.Module):
 
         # dt_cap=None -> cap = lookback (pre-B3 behaviour, reproduces exactly)
         self.decay = DecayInput(n_dyn_channels, lookback, dt_cap=dt_cap)
+        self.input_mode = input_mode  # "d9" = DecayInput (default); "interp" = window_interp_nomask
         d_in = 3 * n_dyn_channels + 2  # +2 for day_sin, day_cos
-        self.encoder = TemporalEncoder(d_in, hidden)
+        # cond_as_input (2026-09-11 ablation): the static site descriptor is appended to
+        # every lookback step as extra input channels (no FiLM). Default False -> d_in unchanged.
+        self.cond_as_input = bool(cond_as_input)
+        if self.cond_as_input:
+            d_in += cond_dim
+        self.d_in_base = d_in
+        # --raf (retrieval-augmented forecasting). "channels": retrieved
+        # episode's C channels are concatenated to every input step.
+        # "prepend": retrieved episode is prepended along time (d_in unchanged).
+        # "dual": a second encoder reads the episode; heads see [h ; h_raf].
+        # "off": nothing added (parameters identical to pre-flag).
+        if raf_mode == "channels":
+            d_in += n_dyn_channels
+        def _mk_enc(d_in_, dropout_):
+            if encoder_type == "transformer":
+                return TransformerTemporalEncoder(d_in_, d_model, n_layers=n_gru_layers, dropout=dropout_)
+            if encoder_type == "patchtst":
+                return PatchTSTEncoder(d_in_, d_model, patch_size=patch_size, n_layers=n_gru_layers, dropout=dropout_)
+            return TemporalEncoder(d_in_, hidden, n_layers=n_gru_layers, dropout=dropout_)
+        self.encoder = _mk_enc(d_in, dropout)
+        d_h = d_model
+        self.encoder_raf = None
+        if raf_mode == "dual":
+            self.encoder_raf = _mk_enc(self.d_in_base, 0.0)
+            d_h = 2 * d_model
+        self.graph = None
         if spatial == "gated":
             self.attn = StationAttentionGated(d_model, n_heads, edge_dim, edge_hidden)
         elif spatial == "flow":
@@ -480,20 +796,88 @@ class PISTNN_ST_v3(nn.Module):
                                                 gate_init=spatial_gate_init)
         elif spatial == "phys":
             self.attn = PhysAdvectiveDiffusion(d_model, edge_dim, body_type=body_type)
+        elif spatial == "hybridgraph":
+            # HybridGraphContext is a CONTEXT module (per-site graph features
+            # feeding FiLM), not an S-dimension coupling operator -- self.attn
+            # stays None for this arm (D5/S1's attn dispatch is untouched).
+            # graph_node_features is set by the caller (run.py) before the
+            # first forward -- see PISTNN_ST_v3.graph / set_roster.
+            self.attn = None
+            self.graph = HybridGraphContext(n_features=graph_node_features,
+                                            ctx_init=graph_ctx_init, ctx_norm=graph_ctx_norm)
+            # Ungated concat: FiLM sees [cond_vec ; ctx_win], so its input
+            # width grows by d_ctx. FiLM is ALWAYS constructed for this arm
+            # (even if use_film is False / cond_vec is None at forward time)
+            # -- see forward()'s hybridgraph branch, which then feeds ctx_win
+            # alone when cond_vec is absent.
+            self.film = FiLMConditioning(cond_dim + self.graph.d_ctx, d_h)
+            self.do_head = nn.Linear(d_h, n_horizons)
+            self.chla_head = nn.Linear(d_h, n_horizons) if heads == "dual" else None
+            self.coupling = CouplingParams()
+            return
         else:  # "off"
             self.attn = None
-        self.film = FiLMConditioning(cond_dim, d_model) if use_film else None
-        self.do_head = nn.Linear(d_model, n_horizons)
-        self.chla_head = nn.Linear(d_model, n_horizons) if heads == "dual" else None
+        self.film = FiLMConditioning(cond_dim, d_h) if use_film else None
+        self.do_head = nn.Linear(d_h, n_horizons)
+        self.chla_head = nn.Linear(d_h, n_horizons) if heads == "dual" else None
         self.coupling = CouplingParams()
+        # --persist-skip: per-horizon gain on the (scaled) last real DO obs,
+        # added to do_head output by run.apply_persist_skip. Init 1 = start
+        # from persistence and learn the change. Absent when off.
+        self.persist_gain = nn.Parameter(torch.ones(n_horizons)) if persist_skip else None
 
-    def forward(self, X, M, dt, clim, day_sin, day_cos, edge_feats, station_mask=None, cond_vec=None):
+    def _encode_chunked(self, Xf):
+        # Memory-only: a batch of B windows carries B*S station-sequences, so
+        # multi-station targets (Ohio S=14) multiply encoder memory by S. When
+        # B*S exceeds enc_chunk (set by run.py to the batch size, i.e. never
+        # more sequences at once than a single-station batch), the encoder runs
+        # chunk by chunk; under grad each chunk is activation-checkpointed and
+        # recomputed in backward. Same full-batch loss and one optimizer step,
+        # so the training rule is identical for every site. enc_chunk=None or
+        # B*S <= enc_chunk -> exactly the old single call.
+        n = Xf.shape[0]
+        chunk = getattr(self, "enc_chunk", None)
+        if chunk is None or n <= chunk:
+            return self.encoder(Xf)
+        outs = []
+        for i in range(0, n, chunk):
+            xc = Xf[i:i + chunk]
+            if torch.is_grad_enabled():
+                outs.append(torch.utils.checkpoint.checkpoint(self.encoder, xc, use_reentrant=False))
+            else:
+                outs.append(self.encoder(xc))
+        return torch.cat(outs, dim=0)
+
+    def forward(self, X, M, dt, clim, day_sin, day_cos, edge_feats, station_mask=None, cond_vec=None,
+                node_idx=None, graph_day_sin=None, graph_day_cos=None,
+                raf_context=None, raf_mask=None, return_h=False):
         B, S, L, C = X.shape
-        x_wide = self.decay(X, M, dt, clim)                          # [B,S,L,3C]
+        if getattr(self, "input_mode", "d9") == "interp":
+            x_wide = window_interp_nomask(X, M, clim)
+        else:
+            x_wide = self.decay(X, M, dt, clim)                          # [B,S,L,3C]
         x_wide = torch.cat([x_wide, day_sin.unsqueeze(-1), day_cos.unsqueeze(-1)], dim=-1)
-        Xf = x_wide.reshape(B * S, L, x_wide.shape[-1])
-        h = self.encoder(Xf).view(B, S, -1)
+        if self.cond_as_input:
+            if cond_vec is None:
+                raise ValueError("cond_as_input=True requires cond_vec at forward time")
+            x_wide = torch.cat([x_wide, cond_vec.unsqueeze(2).expand(-1, -1, L, -1)], dim=-1)
+        raf_wide = None
+        if self.raf_mode in ("prepend", "dual"):
+            raf_wide = self._raf_wide(X, raf_context, raf_mask, day_sin, day_cos, cond_vec)
+        if self.raf_mode == "channels":
+            if raf_context is None:
+                rc = torch.zeros_like(X)
+            else:
+                rc = raf_context if raf_mask is None else raf_context * raf_mask
+            x_wide = torch.cat([x_wide, rc], dim=-1)
+        if self.raf_mode == "prepend":
+            x_wide = torch.cat([raf_wide, x_wide], dim=2)            # [B,S,2L,d_in]
+            h = self.encoder.forward_tail(x_wide.reshape(B * S, 2 * L, x_wide.shape[-1]), L).view(B, S, -1)
+        else:
+            Xf = x_wide.reshape(B * S, L, x_wide.shape[-1])
+            h = self._encode_chunked(Xf).view(B, S, -1)
 
+        h_enc = h  # encoder output, exposed via return_h=True (Co-TSFA)
         attn = None
         if self.attn is not None:
             if self.spatial == "phys":
@@ -504,7 +888,36 @@ class PISTNN_ST_v3(nn.Module):
             else:
                 h, attn = self.attn(h, edge_feats, station_mask)
 
-        if self.film is not None:
+        if self.raf_mode == "dual":
+            if raf_context is None:
+                h_raf = torch.zeros_like(h)
+            else:
+                h_raf = self.encoder_raf(raf_wide.reshape(B * S, L, raf_wide.shape[-1])).view(B, S, -1)
+            h = torch.cat([h, h_raf], dim=-1)                        # [B,S,2*d_model]
+
+        if self.spatial == "hybridgraph" and self.graph is not None:
+            # Season-modulated node context (v1: static A, ungated concat --
+            # see HybridGraphContext docstring). node_idx/graph_day_sin/
+            # graph_day_cos default to "node 0 / this window's own last-
+            # lookback day_sin,cos" when the caller does not supply them (e.g.
+            # a standalone forward() call in a test), so this arm is always
+            # callable without extra plumbing.
+            if node_idx is None:
+                # Review fix (2026-09-08): a silent node-0 default would give
+                # every window node 0's context with no error. Callers on the
+                # hybridgraph path must map windows -> roster nodes
+                # (D.windows_to_node_idx); same contract as cond_vec for FiLM.
+                raise ValueError("spatial='hybridgraph' requires node_idx at forward time")
+            if graph_day_sin is None:
+                graph_day_sin = day_sin[:, :, -1]
+            if graph_day_cos is None:
+                graph_day_cos = day_cos[:, :, -1]
+            ctx_win = self.graph(node_idx, graph_day_sin, graph_day_cos)   # [...,d_ctx]
+            if ctx_win.dim() == 2:            # [B,d_ctx] -> broadcast over S
+                ctx_win = ctx_win.unsqueeze(1).expand(-1, S, -1)
+            cond_used = ctx_win if cond_vec is None else torch.cat([cond_vec, ctx_win], dim=-1)
+            h = self.film(h, cond_used)
+        elif self.film is not None:
             if cond_vec is None:
                 raise ValueError("use_film=True requires cond_vec at forward time")
             h = self.film(h, cond_vec)
@@ -512,7 +925,23 @@ class PISTNN_ST_v3(nn.Module):
         do_hat = self.do_head(h)
         chla_hat = self.chla_head(h) if self.chla_head is not None else None
         gate_val = float(self.attn.gate.item()) if (self.attn is not None and hasattr(self.attn, "gate")) else 0.0
+        if return_h:
+            return do_hat, chla_hat, attn, gate_val, h_enc
         return do_hat, chla_hat, attn, gate_val
+
+    def _raf_wide(self, X, raf_context, raf_mask, day_sin, day_cos, cond_vec):
+        """Retrieved episode -> same per-step layout as the main input
+        (d_in_base = [x_in, m, dt] + day_sin/cos [+ cond]); dt channel is zero
+        (archive episodes carry no gap timers). raf_context None -> all-zero."""
+        B, S, L, C = X.shape
+        if raf_context is None:
+            return torch.zeros(B, S, L, self.d_in_base, dtype=X.dtype, device=X.device)
+        m = torch.ones_like(raf_context) if raf_mask is None else raf_mask
+        wide = torch.cat([raf_context * m, m, torch.zeros_like(m)], dim=-1)
+        wide = torch.cat([wide, day_sin.unsqueeze(-1), day_cos.unsqueeze(-1)], dim=-1)
+        if self.cond_as_input:
+            wide = torch.cat([wide, cond_vec.unsqueeze(2).expand(-1, -1, L, -1)], dim=-1)
+        return wide
 
     def set_gate_frozen(self, frozen):
         """F1 (D10 follow-up, B2_ROUND2_FINDINGS.md): hard-freeze the

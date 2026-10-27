@@ -44,6 +44,7 @@ over the physically relevant range and is monotonically decreasing in T
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 # ---- constants -----------------------------------------------------
 HUBER_DELTA = 0.5
@@ -278,3 +279,46 @@ def adaptive_lambda_update(lam_prev, grad_data_max_abs, grad_term_mean_abs, a=LA
     lam_hat = grad_data_max_abs / (grad_term_mean_abs + 1e-8)
     lam_new = (1 - a) * lam_prev + a * lam_hat
     return float(min(max(lam_new, LAMBDA_MIN), LAMBDA_MAX))
+
+
+# ---------------------------------------------------------------------
+# Co-TSFA contrastive alignment (arXiv:2512.11526). Additive, off by default
+# (run.py --contrastive on). Perturb a window, then penalise the gap between
+# latent-space similarity and output-space similarity of (original, augmented).
+# ---------------------------------------------------------------------
+def augment_window(X, y, mode="input_only", noise_std=0.1, scale_range=0.1, rng=None):
+    """Return (X', y'). rng: optional torch.Generator (None -> global torch RNG).
+    input_only : X' = X + N(0, noise_std^2), y' = y  (latent should NOT move)
+    input_output: X' = s*X, y' = s*y with s ~ U[1-scale_range, 1+scale_range]
+                  drawn per window (latent SHOULD move with the output)."""
+    if mode == "input_only":
+        noise = torch.randn(X.shape, generator=rng, device=X.device, dtype=X.dtype) * noise_std
+        return X + noise, y
+    if mode == "input_output":
+        u = torch.rand(X.shape[0], generator=rng, device=X.device, dtype=X.dtype)
+        s = 1.0 - scale_range + 2.0 * scale_range * u
+        return X * s.view(-1, *([1] * (X.dim() - 1))), y * s.view(-1, *([1] * (y.dim() - 1)))
+    raise ValueError(f"unknown augment mode {mode!r}")
+
+
+def batch_softmax_similarity(a, b, temperature=0.1):
+    """InfoNCE-style: L2-normalise a,b [B,D]; logits_ij = a_i . b_j / T;
+    score_i = softmax_j(logits_i)[i] (the pair's share of the batch).
+    Returns the batch mean of score(a,b) divided by the same score for the
+    unperturbed pair (a,a), so identical inputs give exactly 1.0 in ANY space
+    (latent or output) and alignment_loss is 0 when nothing is perturbed.
+    Scalar, finite."""
+    a = F.normalize(a, dim=-1)
+    b = F.normalize(b, dim=-1)
+    pair = torch.softmax(a @ b.t() / temperature, dim=-1).diagonal().mean()
+    self_ = torch.softmax(a @ a.t() / temperature, dim=-1).diagonal().mean()
+    return pair / (self_ + 1e-8)
+
+
+def alignment_loss(z, z_aug, y, y_aug, temperature=0.1):
+    """L_align = |sim_z(z, z') - sim_y(y, y')| (scalar)."""
+    B = z.shape[0]
+    z, z_aug = z.reshape(B, -1), z_aug.reshape(B, -1)
+    y, y_aug = y.reshape(B, -1), y_aug.reshape(B, -1)
+    return (batch_softmax_similarity(z, z_aug, temperature)
+            - batch_softmax_similarity(y, y_aug, temperature)).abs()

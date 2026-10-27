@@ -38,6 +38,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
+from sklearn.feature_selection import mutual_info_regression
 
 # ---------------------------------------------------------------------
 # Constants
@@ -330,12 +331,17 @@ def get_bucket(df):
 # D9: station panel builder -- explicit NaN, no fill, per-channel
 # presence mask, train-split-only climatology.
 # ---------------------------------------------------------------------
-def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DYN_COLS):
+def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DYN_COLS,
+                            impute="none", gap_cap=None, retrieval_archive=None, impute_k=3):
     """df_raw: parsed (parse_datetime'd) long dataframe, optionally with a
     station_col identifying multiple stations stacked in one frame.
 
     Returns dict of [S, T, ...] arrays:
-      X        [S, T, C]  raw values, NaN kept where missing (C=len(dyn_cols))
+      X        [S, T, C]  raw values, NaN kept where missing (C=len(dyn_cols)) --
+                           or, when impute != "none", the RAW values with
+                           gaps filled per `impute` (see below). M and dt
+                           always describe the RAW (pre-fill) observation
+                           calendar regardless of `impute`.
       M        [S, T, C]  presence mask, 1.0 = real observation
       dt       [S, T, C]  days since the last real observation of that
                            channel, per site; unbounded (capping to LOOKBACK
@@ -347,9 +353,24 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
                            tests_smoke.py test_no_leakage checks this)
       day_sin, day_cos [S, T]
       stations, dates
+      impute_log: list of retrieved-candidate dicts (impute="retrieval"
+                  only, see impute_panel_retrieval), else None.
     train_frac: the chronological fraction of each site's own timeline used
       to fit its climatology (default 0.9, matching the paper's 90/10
       chronological split).
+    impute: "none" (default, byte-identical to pre-impute behaviour),
+      "ffill", "linear", "climatology", or "retrieval" (--impute flag,
+      see impute_panel / impute_panel_retrieval). Applied AFTER M/dt/clim
+      are computed from the raw panel -- those three always reflect the
+      raw calendar, never the filled one, and the target channels (do,
+      chla_ugl) are only ever read at real (M==1) positions downstream
+      (make_windows_v3's m_do/m_chla masks), so a filled value at a
+      previously-missing target position never reaches the loss.
+    gap_cap: passed through to impute_panel / impute_panel_retrieval
+      (None = each site/channel's own median inter-observation gap).
+    retrieval_archive: required when impute="retrieval" -- the candidate
+      bank built by build_retrieval_archive/extend_retrieval_archive.
+    impute_k: top-k for impute="retrieval".
     """
     df = df_raw.copy()
     if station_col is None or station_col not in df.columns:
@@ -392,6 +413,24 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
     dt = _compute_delta_t(M)
     clim = _compute_climatology(X, M, all_dates, train_frac)
 
+    # --impute (additive): M/dt/clim above are already fixed from the RAW
+    # X -- only X itself is (optionally) replaced by a gap-filled copy
+    # below, for whichever downstream consumers want richer encoder input
+    # (make_windows_v3's sliding-window Xw AND its do/chla target lookup,
+    # which is why "none" must leave X untouched: the target lookup relies
+    # on impute="none" being a true no-op, and at every OTHER impute mode
+    # the target read at a filled position is masked out by m_do/m_chla
+    # anyway since fills only ever happen where M==0).
+    impute_log = None
+    if impute != "none":
+        if impute == "retrieval":
+            if retrieval_archive is None:
+                raise ValueError("build_station_panel_v3(impute='retrieval') requires retrieval_archive")
+            X, impute_log = impute_panel_retrieval(X, M, all_dates, retrieval_archive, dyn_cols,
+                                                     k=impute_k, gap_cap=gap_cap)
+        else:
+            X = impute_panel(X, M, all_dates, dyn_cols, impute, train_frac, gap_cap=gap_cap, clim=clim)
+
     # B2 round-2 fix 2 (root cause 2): per-site salinity series, only when
     # the source file actually has a salinity column (Tolo). X_sal/M_sal
     # always exist (all-zero/all-0-mask when absent) so downstream code
@@ -423,7 +462,8 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
 
     return {"stations": stations, "dates": all_dates, "X": X, "M": M, "dt": dt, "clim": clim,
             "day_sin": day_sin, "day_cos": day_cos,
-            "X_sal": X_sal, "M_sal": M_sal, "sal_median": sal_median}
+            "X_sal": X_sal, "M_sal": M_sal, "sal_median": sal_median,
+            "impute_log": impute_log}
 
 
 def _compute_delta_t(M):
@@ -473,6 +513,440 @@ def _compute_climatology(X, M, all_dates, train_frac):
             for t in range(T):
                 clim[s, t, c] = monthly_mean.get(months[t], overall)
     return clim
+
+
+# ---------------------------------------------------------------------
+# --impute {ffill, linear, climatology, retrieval}: optional gap-filling
+# front-end on the daily panel, BEFORE windowing (handoff-plan.md
+# "retrieval-augmented gap-filling + classical interpolation comparison").
+# Reviewer objection was to NAIVE interpolation inventing smooth values and
+# leaking across splits -- these modes stay leakage-safe: M/dt/clim (above)
+# are always computed from the RAW panel before any of this runs, fills are
+# gap-capped (default = that site/channel's own median inter-observation
+# gap -- data-derived, not a tunable constant) so long gaps stay NaN for
+# DecayInput's mask+decay machinery to handle, and climatology/retrieval
+# both fit/retrieve from TRAIN-split-only material.
+# ---------------------------------------------------------------------
+def _compute_median_gap(M):
+    """Default gap_cap: per (site, channel) median gap (in days) between
+    consecutive real observations (M==1). Sites/channels with fewer than 2
+    real observations get gap_cap = T (no effective cap -- there is at
+    most one obs to bridge from anyway, so ffill/linear/climatology cannot
+    over-fill them)."""
+    S, T, C = M.shape
+    gap_cap = np.full((S, C), float(T), dtype=np.float32)
+    for s in range(S):
+        for c in range(C):
+            obs_t = np.where(M[s, :, c] > 0)[0]
+            if len(obs_t) >= 2:
+                gap_cap[s, c] = float(np.median(np.diff(obs_t)))
+    return gap_cap
+
+
+def _resolve_gap_cap(M, gap_cap):
+    if gap_cap is None:
+        return _compute_median_gap(M)
+    if np.isscalar(gap_cap):
+        return np.full((M.shape[0], M.shape[2]), float(gap_cap), dtype=np.float32)
+    return gap_cap
+
+
+def _nan_runs(mask_1d):
+    """Yield (start, end) exclusive index pairs of consecutive False runs
+    in a 1-D boolean "is real observation" mask."""
+    T = len(mask_1d)
+    t = 0
+    while t < T:
+        if not mask_1d[t]:
+            t0 = t
+            while t < T and not mask_1d[t]:
+                t += 1
+            yield t0, t
+        else:
+            t += 1
+
+
+def _impute_ffill(X, M, gap_cap):
+    """Causal: fill each NaN run (length <= gap_cap[s,c]) with the last
+    real value strictly before the run. Leading runs (no preceding real
+    value) are left unfilled -- nothing to carry forward."""
+    S, T, C = X.shape
+    Xo = X.copy()
+    for s in range(S):
+        for c in range(C):
+            mask = M[s, :, c] > 0
+            for t0, t1 in _nan_runs(mask):
+                if t0 == 0 or (t1 - t0) > gap_cap[s, c]:
+                    continue
+                Xo[s, t0:t1, c] = X[s, t0 - 1, c]
+    return Xo
+
+
+def _impute_linear(X, M, gap_cap):
+    """Linear interpolation between the two REAL observations that bracket
+    a NaN run (length <= gap_cap[s,c]). Runs open at either end of the
+    site's own timeline (no bracketing obs on one side) are left
+    unfilled."""
+    S, T, C = X.shape
+    Xo = X.copy()
+    for s in range(S):
+        for c in range(C):
+            mask = M[s, :, c] > 0
+            for t0, t1 in _nan_runs(mask):
+                if t0 == 0 or t1 == T or (t1 - t0) > gap_cap[s, c]:
+                    continue
+                v0, v1 = X[s, t0 - 1, c], X[s, t1, c]
+                n = t1 - t0
+                frac = np.arange(1, n + 1, dtype=np.float32) / (n + 1)
+                Xo[s, t0:t1, c] = v0 + frac * (v1 - v0)
+    return Xo
+
+
+def _impute_climatology(X, M, clim, gap_cap):
+    """Fill each NaN run (length <= gap_cap[s,c]) with the (already
+    train-split-only-fit) per-site per-channel month-of-year climatology
+    mean -- reuses _compute_climatology's own output exactly, no separate
+    fit."""
+    S, T, C = X.shape
+    Xo = X.copy()
+    for s in range(S):
+        for c in range(C):
+            mask = M[s, :, c] > 0
+            for t0, t1 in _nan_runs(mask):
+                if (t1 - t0) > gap_cap[s, c]:
+                    continue
+                Xo[s, t0:t1, c] = clim[s, t0:t1, c]
+    return Xo
+
+
+def impute_panel(X, M, all_dates, dyn_cols, method, train_frac, gap_cap=None, clim=None):
+    """Dispatch for the classical --impute modes ("ffill", "linear",
+    "climatology"). Must be called AFTER M/dt/clim are computed from the
+    raw panel -- returns a NEW array; the caller's X (and M/dt/clim) are
+    left untouched. method="none" is a defensive no-op (build_station_panel_v3
+    never actually calls this for "none", to keep that path byte-identical
+    with zero extra work).
+    """
+    if method == "none":
+        return X.copy()
+    gap_cap = _resolve_gap_cap(M, gap_cap)
+    if method == "ffill":
+        return _impute_ffill(X, M, gap_cap)
+    if method == "linear":
+        return _impute_linear(X, M, gap_cap)
+    if method == "climatology":
+        if clim is None:
+            clim = _compute_climatology(X, M, all_dates, train_frac)
+        return _impute_climatology(X, M, clim, gap_cap)
+    raise ValueError(f"impute_panel: unknown method {method!r}")
+
+
+# ---------------------------------------------------------------------
+# --impute retrieval: MI-scored episode retrieval across the pool + the
+# target's own train split (Piece 2, adapted from WaterRAF's Strategy-A
+# retriever -- github.com/rahuul2992000/WaterRAF, cell 12: MI scoring via
+# mutual_info_regression(candidate_hist_matrix.T, query_hist), >=70%
+# same-site overlap dedup. Our adaptation: multivariate (score per channel,
+# average across channels both query and candidate have real values for --
+# masked-MI, same spirit as the hybridgraph module's masked-cosine), and
+# cross-water-body: a Tolo query CAN retrieve from a NERRS estuary or a
+# GLOS river candidate -- that cross-site borrowing IS the spatial-
+# transfer claim (handoff-plan.md "Piece 2").
+# ---------------------------------------------------------------------
+def _panel_segments(site_key, panel, dyn_cols, lb, stride=None, min_frac=0.3):
+    """Slice one panel's X/M into fixed-length lb segments per station,
+    used as retrieval candidates. Keeps only segments with at least
+    min_frac real coverage (a segment with almost nothing real is useless
+    to retrieve FROM)."""
+    stride = stride or max(1, lb // 2)
+    X = panel["X"]; M = panel["M"]
+    S, T, C = X.shape
+    stations = panel.get("stations", list(range(S)))
+    segs = []
+    for si in range(S):
+        for t0 in range(0, max(T - lb + 1, 0), stride):
+            t1 = t0 + lb
+            Xs = X[si, t0:t1, :]; Ms = M[si, t0:t1, :]
+            if Ms.mean() < min_frac:
+                continue
+            segs.append({"site": site_key, "station": stations[si], "t0": t0, "t1": t1,
+                         "X": Xs.copy(), "M": Ms.copy()})
+    return segs
+
+
+def build_retrieval_archive(pool_panels, target_panel_train, dyn_cols, lb=LOOKBACK):
+    """Build the candidate bank for --impute retrieval: fixed-length lb
+    segments of REAL values from every pool site's own (raw, impute="none")
+    panel, optionally extended with the target's TRAIN-split-only panel.
+    Leakage rule: `target_panel_train` must already be truncated to the
+    target's train split by the caller (run.py) -- this function does not
+    look at dates/train_frac itself, so a caller that passes the full
+    (train+test) target panel here would leak; run.py passes a
+    train-truncated panel only, at finetune time via extend_retrieval_archive.
+
+    pool_panels: {site_id: panel dict} (build_station_panel_v3 output with
+    impute="none" -- the archive's own values are always real observations,
+    never someone else's fill).
+    Returns {"segments": [...]}; each segment has site/station/t0/t1 and
+    X[lb,C]/M[lb,C] (a copy, independent of the source panel's arrays).
+    """
+    archive = {"segments": []}
+    for site_id, panel in (pool_panels or {}).items():
+        archive["segments"].extend(_panel_segments(site_id, panel, dyn_cols, lb))
+    if target_panel_train is not None:
+        archive["segments"].extend(_panel_segments("__target_train__", target_panel_train, dyn_cols, lb))
+    return archive
+
+
+def extend_retrieval_archive(archive, site_key, panel, dyn_cols, lb=LOOKBACK):
+    """Append one more panel's segments into an existing archive IN PLACE
+    (run.py uses this at finetune time to add the target's own train-split
+    panel under site_key, after the archive was already built once from
+    the pool at pretrain time)."""
+    archive["segments"].extend(_panel_segments(site_key, panel, dyn_cols, lb))
+    return archive
+
+
+def attach_raf_context(windows_dict, archive, dyn_cols, k=1, mode="channels", min_shared=4, chunk=512):
+    """--raf: attach to every window dict a retrieved cross-site context.
+
+    windows_dict: {site_key: window dict} (make_windows_v3 output; X/M are
+    [N,S,L,C]). For each (window, station) the top-1 archive segment is the
+    argmax of the same score as _cosine_score (cosine of z-scored shared-valid
+    values pooled over channels; exact vectorized equivalent, computed with
+    matmuls). Scoring z-scores each channel with the archive's own per-channel
+    mean/std first so channel scales are comparable. Candidates from the
+    window's OWN site (segment["site"] == its key) are never eligible
+    (cross-site retrieval). Needs >= min_shared shared-valid values and a
+    score > 0; otherwise the window gets zeros.
+
+    Sets, in place, on each window dict:
+      "raf_context" [N,S,L,C] float32 -- retrieved segment's X (NaN -> 0),
+                    aligned by timestep with X (same array for all three modes;
+                    the model decides how to consume it)
+      "raf_mask"    [N,S,L,C] float32 -- 1 where the retrieved value is real
+    Returns {site_key: (n_station_windows, n_retrieved)}.
+    """
+    if mode not in ("channels", "prepend", "dual"):
+        raise ValueError(f"attach_raf_context: unknown mode {mode!r}")
+    if k != 1:
+        raise NotImplementedError("attach_raf_context: only top-1 (k=1) is implemented")
+    segs = archive.get("segments", []) if archive else []
+    C = len(dyn_cols)
+    stats = {}
+    if not segs:
+        for key, w in windows_dict.items():
+            w["raf_context"] = np.zeros(w["X"].shape, dtype=np.float32)
+            w["raf_mask"] = np.zeros(w["X"].shape, dtype=np.float32)
+            stats[key] = (int(np.prod(w["X"].shape[:2])), 0)
+        return stats
+    cX = np.nan_to_num(np.stack([sg["X"] for sg in segs]).astype(np.float32), nan=0.0)   # [K,L,C]
+    cM = np.stack([sg["M"] for sg in segs]).astype(np.float32)
+    K, Lc, _ = cX.shape
+    site_codes = {}
+    cand_site = np.array([site_codes.setdefault(sg["site"], len(site_codes)) for sg in segs])
+    cnt = cM.sum(axis=(0, 1))
+    mu = (cX * cM).sum(axis=(0, 1)) / np.maximum(cnt, 1.0)
+    var = (((cX - mu) ** 2) * cM).sum(axis=(0, 1)) / np.maximum(cnt, 1.0)
+    sd = np.maximum(np.sqrt(var), 1e-6).astype(np.float32)
+    cZ = ((cX - mu) / sd * cM).reshape(K, -1)
+    cMf = cM.reshape(K, -1)
+    cZ2 = cZ * cZ
+    for key, w in windows_dict.items():
+        X = w["X"]; M = w["M"]
+        N, S, L, _ = X.shape
+        if L != Lc:
+            raise ValueError(f"attach_raf_context: window length {L} != archive segment length {Lc}")
+        qM = M.reshape(N * S, -1).astype(np.float32)
+        qZ = ((np.nan_to_num(X, nan=0.0) - mu) / sd * M).reshape(N * S, -1).astype(np.float32)
+        own = site_codes.get(key, -1)
+        best = np.full(N * S, -1, dtype=np.int64)
+        for a in range(0, N * S, chunk):
+            qm = qM[a:a + chunk]; qz = qZ[a:a + chunk]
+            n = qm @ cMf.T
+            nn_ = np.maximum(n, 1.0)
+            mq = (qz @ cMf.T) / nn_
+            mc = (qm @ cZ.T) / nn_
+            sq = np.sqrt(np.maximum((qz * qz) @ cMf.T / nn_ - mq * mq, 0.0))
+            sc = np.sqrt(np.maximum(qm @ cZ2.T / nn_ - mc * mc, 0.0))
+            cos = ((qz @ cZ.T) / nn_ - mq * mc) / (np.maximum(sq, 1e-8) * np.maximum(sc, 1e-8))
+            cos = np.where(n >= min_shared, cos, -np.inf)
+            if own >= 0:
+                cos[:, cand_site == own] = -np.inf
+            j = cos.argmax(axis=1)
+            top = cos[np.arange(len(j)), j]
+            best[a:a + chunk] = np.where(top > 0, j, -1)
+        ok = best >= 0
+        ctx = np.zeros((N * S, Lc, C), dtype=np.float32)
+        msk = np.zeros((N * S, Lc, C), dtype=np.float32)
+        ctx[ok] = cX[best[ok]]
+        msk[ok] = cM[best[ok]]
+        w["raf_context"] = (ctx * msk).reshape(N, S, Lc, C)
+        w["raf_mask"] = msk.reshape(N, S, Lc, C)
+        stats[key] = (N * S, int(ok.sum()))
+    return stats
+
+
+def _mi_score(query_seg, cand_seg, dyn_cols, min_shared=4):
+    """Per-channel MI between a query segment and a candidate segment,
+    computed only at time-steps where BOTH have a real value (masked-MI).
+    Returns the mean over channels with >=min_shared shared real steps, or
+    None if no channel qualifies. min_shared=4 (not 3): sklearn's
+    mutual_info_regression needs n_samples > n_neighbors, and n_neighbors
+    is capped at 3 below -- 3 shared points alone raises ValueError."""
+    Xq, Mq = query_seg["X"], query_seg["M"]
+    Xc, Mc = cand_seg["X"], cand_seg["M"]
+    scores = []
+    for c in range(len(dyn_cols)):
+        shared = (Mq[:, c] > 0) & (Mc[:, c] > 0)
+        n_shared = int(shared.sum())
+        if n_shared < min_shared:
+            continue
+        n_neighbors = min(3, n_shared - 1)
+        try:
+            s = mutual_info_regression(Xc[shared, c].reshape(-1, 1), Xq[shared, c],
+                                        n_neighbors=n_neighbors, random_state=0)[0]
+        except Exception:
+            continue
+        scores.append(float(s))
+    if not scores:
+        return None
+    return float(np.mean(scores))
+
+
+def _cosine_score(query_seg, cand_seg, dyn_cols, min_shared=4):
+    """Cosine similarity between a query and candidate segment, computed on
+    shared-valid positions across all channels. ~37,000x faster than _mi_score
+    (one dot product vs per-channel sklearn kNN). Returns float in [-1,1] or
+    None if <min_shared shared values exist across all channels combined."""
+    Xq, Mq = query_seg["X"], query_seg["M"]
+    Xc, Mc = cand_seg["X"], cand_seg["M"]
+    shared_vals_q = []
+    shared_vals_c = []
+    for c in range(len(dyn_cols)):
+        shared = (Mq[:, c] > 0) & (Mc[:, c] > 0)
+        if shared.sum() > 0:
+            shared_vals_q.append(Xq[shared, c])
+            shared_vals_c.append(Xc[shared, c])
+    if not shared_vals_q:
+        return None
+    vq = np.concatenate(shared_vals_q)
+    vc = np.concatenate(shared_vals_c)
+    if len(vq) < min_shared:
+        return None
+    # z-score each before cosine so channels on different scales are comparable
+    mq, sq = vq.mean(), max(vq.std(), 1e-8)
+    mc, sc = vc.mean(), max(vc.std(), 1e-8)
+    vq = (vq - mq) / sq
+    vc = (vc - mc) / sc
+    dot = float(np.dot(vq, vc))
+    nq = float(np.linalg.norm(vq))
+    nc = float(np.linalg.norm(vc))
+    if nq < 1e-8 or nc < 1e-8:
+        return 0.0
+    return dot / (nq * nc)
+
+
+def _dedup_overlap(ranked, overlap_thresh=0.70):
+    """>=70% temporal-overlap dedup (WaterRAF Strategy A): among candidates
+    from the SAME site, if two overlap (intersection-over-union of their
+    [t0,t1) ranges) by >=overlap_thresh, keep only the higher-scoring one.
+    `ranked` must already be score-descending [(score, seg), ...]."""
+    kept = []
+    for score, seg in ranked:
+        dup = False
+        for score2, seg2 in kept:
+            if seg["site"] != seg2["site"]:
+                continue
+            a0, a1 = seg["t0"], seg["t1"]; b0, b1 = seg2["t0"], seg2["t1"]
+            inter = max(0, min(a1, b1) - max(a0, b0))
+            union = max(a1, b1) - min(a0, b0)
+            if union > 0 and inter / union >= overlap_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append((score, seg))
+    return kept
+
+
+def impute_panel_retrieval(X, M, all_dates, archive, dyn_cols, k=3, gap_cap=None, lb=LOOKBACK,
+                            exclude_site=None, scorer="cosine"):
+    """--impute retrieval: for every lb-aligned window of the query panel
+    that has a fillable gap, score it (cosine or MI) against every archive candidate,
+    take the top-k after same-site overlap dedup, and fill NaN positions
+    (gap_cap-limited, same rule as the classical modes) from the
+    position-matched REAL values of the single best-scoring retrieved
+    candidate (top-1 of the deduped top-k -- keeps a traceable
+    "this value came from this site" provenance log; WaterRAF also
+    supports top-k averaging).
+
+    Returns (X_imputed, log): log is a list of {"station", "t0", "t1",
+    "source_site", "score"} dicts, one per query window actually filled --
+    run.py aggregates source_site counts for the cross-water-body spatial-
+    transfer evidence.
+
+    exclude_site: site_key to drop from the archive before scoring (so a
+    target panel being imputed never retrieves a stale copy of itself,
+    e.g. if it happens to already be present in the archive under its own
+    site_key from an earlier extend_retrieval_archive call).
+    """
+    gap_cap = _resolve_gap_cap(M, gap_cap)
+    Xo = X.copy()
+    S, T, C = X.shape
+    stride = max(1, lb // 2)
+    log = []
+    cands = [seg for seg in archive.get("segments", []) if seg["site"] != exclude_site]
+    if not cands or T < lb:
+        return Xo, log
+    for si in range(S):
+        for t0 in range(0, T - lb + 1, stride):
+            t1 = t0 + lb
+            Mwin = M[si, t0:t1, :]
+            if Mwin.sum() == 0:
+                continue  # nothing real in this window to match candidates on
+            need_fill = False
+            for c in range(C):
+                mask_c = Mwin[:, c] > 0
+                for r0, r1 in _nan_runs(mask_c):
+                    if (r1 - r0) <= gap_cap[si, c]:
+                        need_fill = True
+                        break
+                if need_fill:
+                    break
+            if not need_fill:
+                continue
+            query_seg = {"X": X[si, t0:t1, :], "M": Mwin}
+            scored = []
+            for cand in cands:
+                if scorer == "mi":
+                    s = _mi_score(query_seg, cand, dyn_cols)
+                else:
+                    s = _cosine_score(query_seg, cand, dyn_cols)
+                if s is not None:
+                    scored.append((s, cand))
+            if not scored:
+                continue
+            scored.sort(key=lambda p: p[0], reverse=True)
+            deduped = _dedup_overlap(scored[:max(k * 4, k)])[:k]
+            if not deduped:
+                continue
+            best_score, best = deduped[0]
+            filled_any = False
+            for c in range(C):
+                mask_c = Mwin[:, c] > 0
+                for r0, r1 in _nan_runs(mask_c):
+                    if (r1 - r0) > gap_cap[si, c]:
+                        continue
+                    fill_mask = best["M"][r0:r1, c] > 0
+                    if not fill_mask.any():
+                        continue
+                    seg = Xo[si, t0 + r0:t0 + r1, c]
+                    seg[fill_mask] = best["X"][r0:r1, c][fill_mask]
+                    filled_any = True
+            if filled_any:
+                log.append({"station": int(si), "t0": int(t0), "t1": int(t1),
+                            "source_site": best["site"], "score": best_score})
+    return Xo, log
 
 
 # ---------------------------------------------------------------------
@@ -693,7 +1167,8 @@ def _fit_monod_site_scale(panel, dyn_cols, train_frac, phys_params):
 
 def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do", "chla_ugl"),
                      dyn_cols=DYN_COLS, window_mode="days", tol_daily=2, tol_sparse=5,
-                     sparse_threshold_days=7, train_frac=0.9, phys_params=None):
+                     sparse_threshold_days=7, train_frac=0.9, phys_params=None,
+                     target_mode='point'):
     """Roll the panel into [B, S, L, C] windows.
 
     window_mode="days" (default, UNCHANGED from round 1 -- byte-identical
@@ -730,9 +1205,9 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
     """
     if window_mode == "obs":
         return _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
-                                     tol_daily, tol_sparse, sparse_threshold_days)
+                                     tol_daily, tol_sparse, sparse_threshold_days, target_mode=target_mode)
     if window_mode == "hybrid":
-        return _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols)
+        return _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols, target_mode=target_mode)
     assert window_mode == "days", f"unknown window_mode {window_mode!r}"
     S, T, C = panel["X"].shape
     Hmax = max(horizons)
@@ -938,7 +1413,7 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
 # Tolo that is ~14 months of real sampling trips, not 14 empty days.
 # ---------------------------------------------------------------------
 def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
-                          tol_daily, tol_sparse, sparse_threshold_days):
+                          tol_daily, tol_sparse, sparse_threshold_days, target_mode='point'):
     """window_mode="obs" implementation.
 
     Design (documented in DESIGN_DELTA.md, cites B2_ROUND1_FINDINGS.md):
@@ -1088,13 +1563,25 @@ def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
             want_valid = want < T
             tc = min(max(want, 0), T - 1)
             for s in range(S):
-                t_do = nearest_real(s, do_i, want)
-                if t_do is not None:
-                    y_do[b, s, hi] = Xall[s, t_do, do_i]; m_do[b, s, hi] = 1.0
+                if target_mode == "window_mean":
+                    vals_do = [Xall[s, tt, do_i] for tt in range(anchor + 1, min(anchor + Hh + 1, T))
+                               if Mall[s, tt, do_i] > 0]
+                    if vals_do:
+                        y_do[b, s, hi] = float(np.mean(vals_do)); m_do[b, s, hi] = 1.0
+                else:
+                    t_do = nearest_real(s, do_i, want)
+                    if t_do is not None:
+                        y_do[b, s, hi] = Xall[s, t_do, do_i]; m_do[b, s, hi] = 1.0
                 if chla_i is not None:
-                    t_ch = nearest_real(s, chla_i, want)
-                    if t_ch is not None:
-                        y_chla[b, s, hi] = Xall[s, t_ch, chla_i]; m_chla[b, s, hi] = 1.0
+                    if target_mode == "window_mean":
+                        vals_ch = [Xall[s, tt, chla_i] for tt in range(anchor + 1, min(anchor + Hh + 1, T))
+                                   if Mall[s, tt, chla_i] > 0]
+                        if vals_ch:
+                            y_chla[b, s, hi] = float(np.mean(vals_ch)); m_chla[b, s, hi] = 1.0
+                    else:
+                        t_ch = nearest_real(s, chla_i, want)
+                        if t_ch is not None:
+                            y_chla[b, s, hi] = Xall[s, t_ch, chla_i]; m_chla[b, s, hi] = 1.0
                 if temp_i is not None:
                     v = Xall[s, tc, temp_i]
                     phys_T[b, s, hi] = 20.0 if np.isnan(v) else v
@@ -1127,7 +1614,7 @@ def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
 # F2 (B2_ROUND2_FINDINGS.md follow-up): hybrid input window -- days-mode
 # anchors/targets, last-K-real-obs encoder input.
 # ---------------------------------------------------------------------
-def _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols):
+def _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols, target_mode='point'):
     """window_mode="hybrid" implementation.
 
     Anchor/target selection is IDENTICAL to window_mode="days": this calls
@@ -1343,6 +1830,459 @@ def cond_vector_for_site_archetype(desc_df, site_id, cond_stats, morph_stats,
             out[z_slot] = (float(val) - mean) / std
             out[miss_slot] = 0.0
     return out
+
+
+# ---------------------------------------------------------------------
+# `--spatial hybridgraph` roster assembly (reviewer Point 3): node
+# features, mixed adjacency (A_phys / A_sim), and window->node-index
+# lookup for model.HybridGraphContext. See handoff-plan.md decisions 1-9
+# and model.HybridGraphContext's docstring for the full design.
+# ---------------------------------------------------------------------
+
+# NODE_GEO_COLS: two DETERMINISTIC, DOCUMENTED proxies from lat/lon --
+# neither is a real GIS coastline/climate-normal lookup (none of those
+# datasets are on disk; WebFetch is banned per project rules). Used ONLY
+# as node-feature inputs to the similarity graph (never as a scientific
+# claim about a site's true coastal distance/climate zone).
+#   coast_distance_km: min haversine distance to a small fixed set of
+#     reference coastal/Great-Lakes-shore points (Atlantic FL, Atlantic
+#     NJ, Pacific CA, Lake Michigan) -- a coarse ORDINAL signal (inland
+#     lakes score far, GA/Ohio rivers score near their nearest reference).
+#   climate_zone: int(abs(lat) // 10) -- a coarse latitude-band proxy for
+#     "warmer vs cooler" (not a Koppen classification).
+NODE_GEO_COLS = ["coast_distance_km", "climate_zone"]
+_COAST_REF_POINTS_LATLON = [
+    (25.0, -80.0),    # Atlantic/Gulf, FL
+    (40.0, -74.0),    # Atlantic, NJ/NY
+    (34.0, -118.5),   # Pacific, CA
+    (43.0, -87.0),    # Lake Michigan shore (Great Lakes proxy "coast")
+]
+
+
+def coast_distance_km_proxy(lat, lon):
+    """See NODE_GEO_COLS docstring above. Returns np.nan if lat/lon absent."""
+    if lat is None or lon is None or not np.isfinite(lat) or not np.isfinite(lon):
+        return np.nan
+    return float(min(haversine_km(lat, lon, rlat, rlon) for rlat, rlon in _COAST_REF_POINTS_LATLON))
+
+
+def climate_zone_proxy(lat):
+    if lat is None or not np.isfinite(lat):
+        return np.nan
+    return float(int(abs(lat) // 10))
+
+
+# NODE_HARMONIC_COLS: K=3 amplitude+phase per channel (temp, do, chla_ugl),
+# fit on that SITE's TRAIN split only (same discipline as
+# _fit_harmonic_chla_climatology, which this reuses/extends -- see
+# _fit_harmonic_coeffs below). 3 channels * 3 harmonics * 2 (amp, phase) = 18.
+_HARMONIC_K = 3
+_HARMONIC_CHANNELS = ["temp", "do", "chla_ugl"]
+NODE_HARMONIC_COLS = [f"{ch}_harm_{stat}{k}" for ch in _HARMONIC_CHANNELS
+                      for k in range(1, _HARMONIC_K + 1) for stat in ("amp", "phase")]
+
+
+def _fit_harmonic_coeffs(panel, dyn_cols, train_frac, channel, K=_HARMONIC_K):
+    """Per-site (amp_k, phase_k) for k=1..K, extending
+    _fit_harmonic_chla_climatology's fit (same least-squares-over-
+    (doy, value) design, same TRAIN-split-only discipline) to an arbitrary
+    dynamic channel instead of hardcoding chla_ugl, and returning the
+    harmonic COEFFICIENTS (for the similarity-graph node features) rather
+    than a 366-day lookup curve. A site with <2 real train-split
+    observations of `channel` gets all-zero coefficients (no fabrication,
+    same convention as _fit_harmonic_chla_climatology).
+
+    Returns [S, 2K] float32: [amp_1, phase_1, amp_2, phase_2, ...].
+    """
+    S = panel["X"].shape[0]
+    out = np.zeros((S, 2 * K), dtype=np.float32)
+    if channel not in dyn_cols:
+        return out
+    ch_i = dyn_cols.index(channel)
+    X, M = panel["X"], panel["M"]
+    T = X.shape[1]
+    doy_all = pd.DatetimeIndex(panel["dates"]).dayofyear.values
+    cut = int(round(T * train_frac))
+    for s in range(S):
+        valid = (M[s, :, ch_i] > 0).copy()
+        valid[cut:] = False
+        n_valid = int(valid.sum())
+        if n_valid < 2:
+            continue
+        doy = doy_all[valid].astype(np.float64)
+        y = X[s, valid, ch_i].astype(np.float64)
+        cols = [np.ones_like(doy)]
+        for k in range(1, K + 1):
+            cols.append(np.cos(2 * np.pi * k * doy / 365.25))
+            cols.append(np.sin(2 * np.pi * k * doy / 365.25))
+        design = np.stack(cols, axis=1)
+        coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+        for k in range(1, K + 1):
+            a_k, b_k = coef[2 * k - 1], coef[2 * k]
+            out[s, 2 * (k - 1)] = float(np.hypot(a_k, b_k))          # amplitude
+            out[s, 2 * (k - 1) + 1] = float(np.arctan2(b_k, a_k))    # phase
+    return out
+
+
+def fit_node_harmonic_features(panel, dyn_cols, train_frac, stations_order):
+    """[len(stations_order), len(NODE_HARMONIC_COLS)] harmonic node-feature
+    block for one site's panel (S may be 1 for a pool site or >1 for a
+    multi-station target panel; stations_order must match panel["stations"]
+    order, i.e. pass panel["stations"] itself for the common case)."""
+    blocks = [_fit_harmonic_coeffs(panel, dyn_cols, train_frac, ch) for ch in _HARMONIC_CHANNELS]
+    return np.concatenate(blocks, axis=1).astype(np.float32)  # [S, 18]
+
+
+def fit_roster_geo_harmonic_stats(geo_harm_rows, source_mask):
+    """z-score stats (mean, std) for NODE_GEO_COLS + NODE_HARMONIC_COLS,
+    fit on SOURCE (pool) rows only -- same "fit on source, apply to
+    everyone" discipline as fit_cond_stats/fit_archetype_cond_stats.
+    geo_harm_rows: [N, len(NODE_GEO_COLS)+len(NODE_HARMONIC_COLS)] raw
+    (unscaled, NaN allowed) values; source_mask: [N] bool.
+    Returns (mean[F], std[F])."""
+    sub = geo_harm_rows[source_mask]
+    mean = np.zeros(sub.shape[1], dtype=np.float64)
+    std = np.ones(sub.shape[1], dtype=np.float64)
+    for j in range(sub.shape[1]):
+        vals = sub[:, j]
+        vals = vals[np.isfinite(vals)]
+        if len(vals):
+            mean[j] = vals.mean()
+            s = vals.std()
+            std[j] = s if s > 1e-6 else 1.0
+    return mean, std
+
+
+NODE_FEATURE_DIM = ARCHETYPE_COND_DIM + len(NODE_GEO_COLS) + len(NODE_HARMONIC_COLS)
+
+
+# ---------------------------------------------------------------------
+# Round-2 fix (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md
+# addendum): the similarity graph must not compare nodes on WHETHER a
+# field is missing (miss-flag columns) or on the archetype one-hot
+# (that is the archetype-restricted CANDIDATE rule's job, not the
+# cosine metric's). sim_feature_index() is the fixed column-index list
+# into a NODE_FEATURE_DIM-wide node_feats row that the SIMILARITY
+# metric is allowed to see: desc z (3) + drain z (1) + morphology z (4)
+# + geo (2) + harmonic (18) = 28 dims, in that order -- the SAME order
+# build_roster_valid_mask below uses for its columns.
+# ---------------------------------------------------------------------
+def sim_feature_index():
+    """Column indices into a NODE_FEATURE_DIM-wide node_feats row used by
+    the similarity metric in build_roster_adjacency. Derived from the same
+    constants build_roster_node_features/cond_vector_for_site_archetype
+    use, so it stays in sync with any future change to that layout instead
+    of hardcoding offsets."""
+    idx = list(range(len(COND_DESC_COLS)))                 # desc z: 0,1,2
+    idx.append(2 * len(COND_DESC_COLS))                      # drain z: 6
+    morph_z_start = COND_DIM + len(ARCHETYPE_CLASSES)        # 11
+    idx += [morph_z_start + 2 * i for i in range(len(MORPH_COLS))]  # 11,13,15,17
+    geo_start = ARCHETYPE_COND_DIM                            # 19
+    idx += list(range(geo_start, geo_start + len(NODE_GEO_COLS)))        # 19,20
+    harm_start = geo_start + len(NODE_GEO_COLS)                # 21
+    idx += list(range(harm_start, harm_start + len(NODE_HARMONIC_COLS)))  # 21..38
+    expect = len(COND_DESC_COLS) + 1 + len(MORPH_COLS) + len(NODE_GEO_COLS) + len(NODE_HARMONIC_COLS)
+    assert len(idx) == expect, f"sim_feature_index length {len(idx)} != {expect}"
+    return idx
+
+
+def build_roster_valid_mask(desc_df, site_ids, cond_stats, morph_stats, geo_harm_raw,
+                             drain_area_by_site=None, drain_area_stats=None):
+    """[N, len(sim_feature_index())] bool -- True where the corresponding
+    sim_feature_index() column is a REAL (non-missing) value for that node.
+
+    Desc/drain/morphology validity is read off the SAME miss-flag columns
+    cond_vector_for_site_archetype already computes (recomputed here per
+    site -- cheap, N is a few dozen nodes). Geo/harmonic validity is
+    np.isfinite on the RAW geo_harm_raw value, because
+    build_roster_node_features z-scores geo/harmonic and substitutes 0.0
+    for a missing entry -- by the time that 0.0 lands in node_feats it is
+    indistinguishable from a genuine zero z-score, so missingness must be
+    read here, before that substitution.
+
+    Round-2 fix (HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md addendum): without
+    this, build_roster_adjacency's cosine similarity treated "both nodes
+    are missing the same field" as agreement, which is what drove Mendota's
+    similarity edges to a buoy + two estuaries instead of any lake.
+    """
+    N = len(site_ids)
+    F_sim = len(sim_feature_index())
+    out = np.zeros((N, F_sim), dtype=bool)
+    n_desc = len(COND_DESC_COLS)
+    n_morph = len(MORPH_COLS)
+    n_geo = len(NODE_GEO_COLS)
+    n_harm = len(NODE_HARMONIC_COLS)
+    morph_idx = COND_DIM + len(ARCHETYPE_CLASSES)
+    for i, sid in enumerate(site_ids):
+        da = drain_area_by_site.get(sid) if drain_area_by_site else None
+        base = cond_vector_for_site_archetype(desc_df, sid, cond_stats, morph_stats,
+                                               drain_area_sqmi=da, drain_area_stats=drain_area_stats)
+        col = 0
+        for k in range(n_desc):
+            out[i, col] = base[n_desc + k] == 0.0     # desc miss flags at [3,4,5]
+            col += 1
+        out[i, col] = base[2 * n_desc + 1] == 0.0      # drain miss flag at [7]
+        col += 1
+        for k in range(n_morph):
+            out[i, col] = base[morph_idx + 2 * k + 1] == 0.0  # morph miss flags at [12,14,16,18]
+            col += 1
+        for k in range(n_geo):
+            out[i, col] = bool(np.isfinite(geo_harm_raw[i, k]))
+            col += 1
+        for k in range(n_harm):
+            out[i, col] = bool(np.isfinite(geo_harm_raw[i, n_geo + k]))
+            col += 1
+    assert col == F_sim
+    return out
+
+
+# ---------------------------------------------------------------------
+# Round-2 fix (target morphology, plan item 4): a `--spatial hybridgraph`
+# loader for data/pretrain_pool_v1/target_station_morphology.csv (built
+# 2026-09-08 but never wired into the roster before this fix -- see
+# TARGET_MORPHOLOGY_PROVENANCE.md's 2026-09-09 addendum). Used ONLY at the
+# hybridgraph node-feature call sites in run.py's finetune_and_evaluate --
+# never merged into the desc_df used for the FiLM cond_vec / resolve_body_type
+# path, which stays byte-identical (plan: "FiLM descriptor path ... untouched").
+# ---------------------------------------------------------------------
+def load_target_morphology(csv_path):
+    """Load target_station_morphology.csv, normalizing site_id to the
+    RUNTIME id convention model_v3/run.py's TARGET_COND_ID dict produces
+    (GA_<n>, OH_<n>, Tolo_<name>, ME). KNOWN FIX: the CSV's Ohio rows are
+    stored as "Ohio_<station>" (built before this round) but
+    TARGET_COND_ID["Ohio"] produces "OH_<station>" -- translated here
+    (Ohio_ -> OH_) so the merge below actually finds them. The CSV file on
+    disk is left byte-identical; only this in-memory copy is renamed (see
+    TARGET_MORPHOLOGY_PROVENANCE.md's "KNOWN DEFECT" note).
+
+    Returns a DataFrame indexed by the normalized site_id, columns =
+    MORPH_COLS only, NaN where the source had no value (missing_flag=1
+    rows stay NaN -- never fabricated).
+    """
+    df = pd.read_csv(csv_path)
+    df["site_id"] = df["site_id"].astype(str).str.replace(r"^Ohio_", "OH_", regex=True)
+    df = df.set_index("site_id")
+    cols = [c for c in MORPH_COLS if c in df.columns]
+    return df[cols]
+
+
+def merge_target_morphology(desc_df, morph_df):
+    """Return a COPY of desc_df with MORPH_COLS populated from morph_df
+    (data.load_target_morphology's output) for matching site_ids. Adds new
+    rows for ids present in morph_df but absent from desc_df -- every
+    other column stays NaN on those new rows (so body_type/archetype
+    resolution is UNCHANGED: "row present but body_type NaN" degrades
+    exactly like "row is None" in cond_vector_for_site_archetype -- see
+    that function's `row is None` branches). Never overwrites a non-null
+    value already present in desc_df. desc_df itself is NOT mutated.
+    """
+    out = desc_df.copy()
+    for col in MORPH_COLS:
+        if col not in out.columns:
+            out[col] = np.nan
+    missing_ids = [sid for sid in morph_df.index if sid not in out.index]
+    if missing_ids:
+        add = pd.DataFrame(index=pd.Index(missing_ids, name=out.index.name),
+                            columns=out.columns)
+        out = pd.concat([out, add])
+    for sid, row in morph_df.iterrows():
+        for col in MORPH_COLS:
+            if col not in row.index:
+                continue
+            val = row[col]
+            if pd.isna(val):
+                continue
+            cur = out.at[sid, col] if col in out.columns else np.nan
+            if pd.isna(cur):
+                out.at[sid, col] = val
+    return out
+
+
+def build_roster_node_features(desc_df, site_ids, cond_stats, morph_stats,
+                                geo_harm_raw, geo_harm_stats,
+                                drain_area_by_site=None, drain_area_stats=None):
+    """[N, NODE_FEATURE_DIM] roster node-feature matrix for HybridGraphContext.
+
+    site_ids: ordered list of N node ids (roster order == graph node index).
+    desc_df/cond_stats/morph_stats: as in cond_vector_for_site_archetype --
+      reused verbatim for the descriptor+archetype+morphology block
+      (ARCHETYPE_COND_DIM dims; z-scored/missing-flagged exactly as the
+      FiLM descriptor path is, but this copy feeds the GRAPH node features
+      only -- it is never added to ARCHETYPE_COND_DIM/the FiLM cond_vec).
+    geo_harm_raw: [N, len(NODE_GEO_COLS)+len(NODE_HARMONIC_COLS)] raw values
+      (coast_distance_km, climate_zone, then the 18 harmonic coefficients),
+      one row per site_ids entry, NaN where unavailable.
+    geo_harm_stats: (mean, std) from fit_roster_geo_harmonic_stats, fit on
+      source rows only.
+    drain_area_by_site/drain_area_stats: optional, passed straight through
+      to cond_vector_for_site_archetype (Ohio's only extra static covariate).
+    """
+    N = len(site_ids)
+    out = np.zeros((N, NODE_FEATURE_DIM), dtype=np.float32)
+    mean, std = geo_harm_stats
+    n_geo_harm = len(NODE_GEO_COLS) + len(NODE_HARMONIC_COLS)
+    for i, sid in enumerate(site_ids):
+        da = drain_area_by_site.get(sid) if drain_area_by_site else None
+        base = cond_vector_for_site_archetype(desc_df, sid, cond_stats, morph_stats,
+                                               drain_area_sqmi=da, drain_area_stats=drain_area_stats)
+        out[i, :ARCHETYPE_COND_DIM] = base
+        for j in range(n_geo_harm):
+            v = geo_harm_raw[i, j]
+            out[i, ARCHETYPE_COND_DIM + j] = 0.0 if not np.isfinite(v) else float((v - mean[j]) / std[j])
+    return out
+
+
+def build_roster_adjacency(node_feats, source_of_node, phys_edge_lookup=None, k=3,
+                            archetype_of_node=None, sim_mask=None, valid_mask=None):
+    """(A_phys, A_sim), both [N, N] float32.
+
+    A_phys: physical adjacency, ONLY within one source (0 across two
+      different sources/water bodies -- physical edges never span
+      unrelated systems). `source_of_node[i]` groups nodes into sources;
+      `phys_edge_lookup(source_id, node_ids_in_source) -> [n,n] or None`
+      is an OPTIONAL caller-supplied callback that returns a within-source
+      physical distance/connectivity matrix (e.g. GA's directed link
+      matrix, Tolo's transect distance -- the existing edge builders in
+      this module); when it returns None (or is not supplied) that
+      source's nodes get an identity-only A_phys block (no physical edges
+      known -- e.g. single-station pool sites, which are their own
+      trivial "source" of size 1).
+
+    A_sim: kNN similarity, k=3, SYMMETRIZED (edge kept if either endpoint
+      has the other in its top-k) -- this is what guarantees every node
+      has neighbours regardless of source, fixing the S=1-at-pretraining
+      problem the other spatial arms could not escape (handoff-plan.md
+      decision 3).
+
+    ROUND-2 FIX (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md
+    addendum): two additive, OPTIONAL changes, each gated on its own new
+    kwarg so a caller that passes NONE of them gets the exact prior
+    behaviour byte-for-byte (unmasked cosine over every node_feats column,
+    every other node a kNN candidate):
+
+      1. MASKED cosine (sim_mask AND valid_mask both required together --
+         if either is None, cosine falls back to ALL node_feats columns,
+         unmasked, exactly as before this fix). `sim_mask`: iterable of
+         column indices into node_feats (see sim_feature_index()) that
+         participate in the similarity metric -- excludes every miss-flag
+         column and the archetype one-hot, so two nodes that share ONLY
+         "this field happens to be missing" no longer score as similar.
+         `valid_mask`: [N, len(sim_mask)] bool (see
+         build_roster_valid_mask), True where that node's value at that
+         similarity column is a REAL observation. For a pair (i,j),
+         cosine is computed over columns valid for BOTH; if fewer than 2
+         columns are jointly valid, sim(i,j) = -inf (no comparison
+         possible -- that pair can never be a kNN edge).
+      2. CANDIDATE RESTRICTION (archetype_of_node: length-N iterable of
+         data.ARCHETYPE_CLASSES entries or None per node, aligned to
+         source_of_node -- None entries never match, including each
+         other). When supplied, node i's kNN candidates are restricted to
+         CROSS-SOURCE nodes (source_of_node[j] != source_of_node[i] --
+         a multi-station target's own sibling stations are A_phys's job,
+         never A_sim's, so this also kills the self-clique failure mode)
+         that ALSO share i's archetype; if fewer than k such candidates
+         exist, the candidate set widens to ALL cross-source nodes (any
+         archetype) -- same-source nodes are NEVER candidates once
+         archetype_of_node is supplied. When archetype_of_node is None,
+         every other node (same-source included) is a candidate, matching
+         the original implementation exactly.
+    """
+    N = node_feats.shape[0]
+    A_phys = np.zeros((N, N), dtype=np.float32)
+    by_source = {}
+    for i, src in enumerate(source_of_node):
+        by_source.setdefault(src, []).append(i)
+    for src, idxs in by_source.items():
+        block = phys_edge_lookup(src, idxs) if phys_edge_lookup is not None else None
+        if block is not None:
+            block = np.asarray(block, dtype=np.float32)
+            for a, ia in enumerate(idxs):
+                for b, ib in enumerate(idxs):
+                    if ia != ib:
+                        A_phys[ia, ib] = block[a, b]
+
+    use_masked = sim_mask is not None and valid_mask is not None
+    if use_masked:
+        cols = np.asarray(list(sim_mask), dtype=np.int64)
+        feats_sim = node_feats[:, cols].astype(np.float64)   # [N, F_sim]
+        vmask = np.asarray(valid_mask, dtype=bool)             # [N, F_sim]
+        sim = np.full((N, N), -np.inf, dtype=np.float64)
+        for i in range(N):
+            vi = vmask[i]
+            for j in range(N):
+                if j == i:
+                    continue
+                shared = vi & vmask[j]
+                if int(shared.sum()) < 2:
+                    continue
+                a = feats_sim[i, shared]; b = feats_sim[j, shared]
+                na = np.linalg.norm(a); nb = np.linalg.norm(b)
+                if na < 1e-8 or nb < 1e-8:
+                    continue
+                sim[i, j] = float(np.dot(a, b) / (na * nb))
+    else:
+        # Unmasked cosine on z-scored features (features are already
+        # z-scored by build_roster_node_features; norm again here
+        # defensively so an all-zero row -- e.g. total-missing node --
+        # does not divide by 0). Byte-identical to the pre-fix behaviour.
+        norm = np.linalg.norm(node_feats, axis=1, keepdims=True)
+        norm[norm < 1e-8] = 1.0
+        unit = node_feats / norm
+        sim = (unit @ unit.T).astype(np.float64)
+        np.fill_diagonal(sim, -np.inf)
+
+    A_sim = np.zeros((N, N), dtype=np.float32)
+    source_arr = np.asarray(source_of_node)
+    arch_arr = np.asarray(archetype_of_node, dtype=object) if archetype_of_node is not None else None
+    all_idx = np.arange(N)
+    for i in range(N):
+        if N <= 1:
+            continue
+        if arch_arr is not None:
+            cross = all_idx[(all_idx != i) & (source_arr != source_arr[i])]
+            if len(cross) == 0:
+                continue
+            if arch_arr[i] is None:
+                same_arch = np.array([], dtype=np.int64)  # unknown archetype matches nothing
+            else:
+                same_arch = cross[arch_arr[cross] == arch_arr[i]]
+            candidates = same_arch if len(same_arch) >= k else cross
+        else:
+            candidates = all_idx[all_idx != i]
+        if len(candidates) == 0:
+            continue
+        kk = min(k, len(candidates))
+        cand_sim = sim[i, candidates]
+        order = np.argsort(-cand_sim)[:kk]
+        nn_idx = candidates[order]
+        nn_idx = nn_idx[np.isfinite(cand_sim[order])]   # drop "no valid comparison" picks
+        A_sim[i, nn_idx] = 1.0
+    A_sim = np.maximum(A_sim, A_sim.T)        # symmetrize: keep if EITHER direction picked it
+    return A_phys, A_sim
+
+
+def windows_to_node_idx(lake_ids, roster_index, station_names=None):
+    """Map a batch of windows to their roster node index.
+
+    lake_ids: length-B list/array (S=1 pool windows: one site_id per
+      window -- the same w["lake_id"] pattern run.py already uses to build
+      cond_vecs). Returns int64 [B].
+
+    For an S>1 multi-station fine-tune window (GA/Ohio/Tolo), pass
+    station_names: [B, S] (or [S], broadcast) of per-station site ids
+    instead of lake_ids, and this returns int64 [B, S] -- one roster node
+    PER STATION, since e.g. GA's 24 stations are 24 distinct graph nodes,
+    not one. (This generalizes the plan's `-> [B]` shorthand to S>1; at
+    S=1 the two forms are numerically identical after model.py's own
+    broadcast -- see HybridGraphContext's docstring.)
+
+    roster_index: {site_id: node_index} dict.
+    """
+    if station_names is not None:
+        arr = np.asarray(station_names)
+        idx = np.vectorize(lambda s: roster_index[s])(arr)
+        return idx.astype(np.int64)
+    return np.array([roster_index[lid] for lid in lake_ids], dtype=np.int64)
 
 
 # ---------------------------------------------------------------------

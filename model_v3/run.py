@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 import warnings
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -57,9 +58,11 @@ GA_FLOWPATH_XLSX = ASSETS_DIR / "GA_station_flowpath_COMID_final.xlsx"
 GA_ADJACENCY_XLSX = ASSETS_DIR / "GA_adjacency_trueHydroseq_24km_joined.xlsx"
 
 BATCH_SIZE = 1024
+DO_TARGET_MODE = "absolute"  # set from --do-target in main (used by _eval_data_loss persist skip)
+CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
-DEVICE = torch.device("cpu")  # CPU/CUDA only, matching v2 -- never MPS
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # CPU/CUDA only, never MPS. Was hardcoded cpu until 2026-09-09 -- every earlier Colab run was CPU.
 
 SMOKE_LAKES = ["BM", "CR", "TR"]  # 3 source lakes for --smoke, from BUCKETS["Meso_Cool"]
 
@@ -154,12 +157,44 @@ def pool_val_split(n, val_frac, seed):
     return train_idx, val_idx
 
 
-def _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t):
+class _UnitGain:
+    """Stand-in model with gain=1 so apply_persist_skip returns z_last itself."""
+    def __init__(self, n):
+        self.persist_gain = torch.ones(n)
+
+def apply_persist_skip(model, do_hat, last_obs, last_mask, sat_base, sy_do, do_target):
+    """--persist-skip: do_hat (scaled target space, [B,S,H]) += gain_h * z_last,
+    where z_last is the last REAL lookback DO expressed in the SAME scaled target
+    space (anomaly vs the horizon's baseline, or log1p for absolute). With gain=1
+    the raw forecast is exactly last_obs + learned change. Cells whose last DO is
+    not real get no skip. No-op when the model has no persist_gain."""
+    gain = getattr(model, "persist_gain", None)
+    if gain is None:
+        return do_hat
+    last = last_obs.unsqueeze(-1).expand_as(do_hat)
+    if do_target == "absolute":
+        raw_t = torch.log1p(torch.clamp(last, min=0.0))
+    else:
+        raw_t = last - sat_base
+    mean = torch.as_tensor(sy_do.mean_, dtype=do_hat.dtype, device=do_hat.device)
+    scale = torch.as_tensor(sy_do.scale_, dtype=do_hat.dtype, device=do_hat.device)
+    z = (raw_t - mean) / scale
+    z = z * last_mask.unsqueeze(-1)
+    return do_hat + gain.to(do_hat.device).view(1, 1, -1) * z
+
+
+def _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t,
+                     val_node_idx=None, val_graph_day_sin=None, val_graph_day_cos=None,
+                     val_raf_context=None, val_raf_mask=None):
     """Validation criterion for early stopping: the DATA loss term only
     (masked_weighted_huber on do [+ head_balance_loss with chla if the
     model has a chla head]) -- deliberately excludes the physics penalty
     so the stopping criterion is comparable across --lambda arms (fixed/
-    adaptive/off would otherwise weight physics differently)."""
+    adaptive/off would otherwise weight physics differently).
+
+    val_node_idx/val_graph_day_sin/val_graph_day_cos (additive, default
+    None): `--spatial hybridgraph` passthrough to model()'s node_idx/
+    graph_day_sin/graph_day_cos kwargs -- every other arm ignores them."""
     (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask,
      do_sat_baseline, chla_baseline) = val_batch
@@ -170,7 +205,14 @@ def _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t):
             X.to(DEVICE), M.to(DEVICE), dt.to(DEVICE), clim.to(DEVICE),
             day_sin.to(DEVICE), day_cos.to(DEVICE), edge_feats_t,
             station_mask=station_mask.to(DEVICE),
-            cond_vec=val_cond_t.to(DEVICE) if val_cond_t is not None else None)
+            cond_vec=val_cond_t.to(DEVICE) if val_cond_t is not None else None,
+            node_idx=val_node_idx.to(DEVICE) if val_node_idx is not None else None,
+            graph_day_sin=val_graph_day_sin.to(DEVICE) if val_graph_day_sin is not None else None,
+            graph_day_cos=val_graph_day_cos.to(DEVICE) if val_graph_day_cos is not None else None,
+            raf_context=val_raf_context.to(DEVICE) if val_raf_context is not None else None,
+            raf_mask=val_raf_mask.to(DEVICE) if val_raf_mask is not None else None)
+        do_hat = apply_persist_skip(model, do_hat, do_last_obs.to(DEVICE), do_last_mask.to(DEVICE),
+                                    do_sat_baseline.to(DEVICE), sy_do, DO_TARGET_MODE)
         mask_do = (m_do.to(DEVICE) > 0).float()
         l_do = L.masked_weighted_huber(do_hat, y_do_log.to(DEVICE), mask_do, m_do.to(DEVICE))
         if chla_hat is not None:
@@ -378,7 +420,9 @@ def str_or_float(x):
 PRETRAIN_HORIZONS = {"1": [1], "task": list(D.HORIZONS), "both": [1] + list(D.HORIZONS)}
 
 
-def remap_head_for_finetune(state_dict, pretrain_horizons, finetune_horizons=tuple(D.HORIZONS)):
+def remap_head_for_finetune(state_dict, pretrain_horizons, finetune_horizons=None):
+    if finetune_horizons is None:
+        finetune_horizons = tuple(D.HORIZONS)
     """Slice do_head/chla_head weight ROWS from the pretrained
     `pretrain_horizons`-shaped head down to the fine-tune model's
     `finetune_horizons`-shaped head (B2 round-2 fix 4 weight-loading rule,
@@ -406,6 +450,11 @@ def remap_head_for_finetune(state_dict, pretrain_horizons, finetune_horizons=tup
     if ph == fh:
         return sd
     idx = [ph.index(h) for h in fh if h in ph]
+    if "persist_gain" in sd:
+        if len(idx) == len(fh):
+            sd["persist_gain"] = sd["persist_gain"][idx].clone()
+        else:
+            sd.pop("persist_gain", None)
     for head_name in ("do_head", "chla_head"):
         wk, bk = f"{head_name}.weight", f"{head_name}.bias"
         if wk not in sd:
@@ -532,7 +581,10 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                   cond_t, lambda_mode, chla_mode, log_prefix="", horizons=None,
                   val_batch=None, val_cond_t=None, early_stop=True, patience=20,
                   spatial_lr=None, min_epochs=0, val_smooth=0.0, conv_tol=0.0, conv_window=5,
-                  do_target="absolute", chla_target="absolute"):
+                  do_target="absolute", chla_target="absolute",
+                  node_idx_t=None, graph_day_sin_t=None, graph_day_cos_t=None,
+                  val_node_idx=None, val_graph_day_sin=None, val_graph_day_cos=None,
+                  raf_context_t=None, raf_mask_t=None, val_raf_context=None, val_raf_mask=None):
     """`epochs` is the CEILING when early_stop is on (max-epochs-pN) and the
     EXACT fixed epoch count when early_stop is off (epochs-pN) -- the
     caller picks which one to pass. Early stopping requires val_batch (a
@@ -546,12 +598,22 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     stop_info = {"early_stop": bool actually used, "stopping_epoch": int
     (1-indexed, epochs actually run), "best_epoch": int or None,
     "best_val_loss": float or None}.
+
+    node_idx_t/graph_day_sin_t/graph_day_cos_t (additive, default None):
+    `--spatial hybridgraph` passthrough, same [n, ...] length/indexing as
+    `cond_t` (sliced by the same `bidx` each minibatch) -- every other arm
+    leaves these None and model() ignores them entirely.
+
+    raf_context_t/raf_mask_t/val_raf_context/val_raf_mask (additive, default
+    None): `--raf` passthrough, same [n, S, L, C] indexing as X (sliced by the
+    same `bidx`); None -> model() degrades gracefully (zeros).
     """
     (X, M, dt, clim, day_sin, day_cos, station_mask, y_do_log, m_do, y_chla_log, m_chla,
      phys_T, phys_TN, phys_TP, phys_S, m_T, m_TN, m_TP, do_last_obs, do_last_mask,
      do_sat_baseline, chla_baseline_all) = batch
     n = X.shape[0]
     model = model.to(DEVICE).float(); model.train()
+    model.enc_chunk = BATCH_SIZE  # encoder memory cap in sequences (see model._encode_chunked)
     # S1 escalation: give the (few) spatial params their own, larger LR so they
     # actually move during the short fine-tune. Default (spatial_lr=None) -> one
     # group at `lr`, byte-identical to before. Phase-1 has model.attn=None, so
@@ -571,6 +633,27 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     Kn, Kp, Tref = phys_params["Kn"], phys_params["Kp"], phys_params["Tref"]
     horizons = D.HORIZONS if horizons is None else horizons  # B2 round-2 fix 4: caller-supplied horizons
     horizons_t = torch.tensor([float(h) for h in horizons]).view(1, 1, -1)
+
+    if getattr(model, "persist_gain", None) is not None:
+        # Data-derived gain init: per-horizon least-squares slope of the scaled
+        # target on the scaled last real DO, over THIS phase's training windows
+        # only (cells where both are real). ~1 when today predicts day H, ~0
+        # when it does not -- no hand-set value, same rule for every site.
+        with torch.no_grad():
+            z = apply_persist_skip(_UnitGain(len(horizons)), torch.zeros_like(y_do_log), do_last_obs,
+                                   do_last_mask, do_sat_baseline, sy_do, do_target)
+            ok = (m_do > 0) & (do_last_mask.unsqueeze(-1) > 0)
+            g = []
+            for hi in range(z.shape[-1]):
+                zz = z[..., hi][ok[..., hi]].double(); yy = y_do_log[..., hi][ok[..., hi]].double()
+                if zz.numel() < 2 or float(zz.var()) < 1e-12:
+                    g.append(0.0); continue
+                zc = zz - zz.mean(); yc = yy - yy.mean()
+                g.append(float((zc * yc).sum() / (zc * zc).sum()))
+            model.persist_gain.data = torch.tensor(g, dtype=model.persist_gain.dtype,
+                                                   device=model.persist_gain.device)
+        print(f"    {log_prefix}[phase {phase}] persist_gain init (LS slope, train only): "
+              + " ".join(f"H{h}={v:.3f}" for h, v in zip(horizons, g)))
 
     do_early_stop = bool(early_stop) and val_batch is not None and val_batch[0].shape[0] > 0
     best_val = float("inf"); best_state = None; best_epoch = None; epochs_since_improve = 0
@@ -606,7 +689,7 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     idx_all = np.arange(n)
     for epoch in range(epochs):
         np.random.shuffle(idx_all)
-        ep_loss = 0.0; viol_epoch = []; nb = 0
+        ep_loss = 0.0; viol_epoch = []; nb = 0; align_epoch = []
         for bstart in range(0, n, min(BATCH_SIZE, n)):
             bidx = idx_all[bstart:bstart + min(BATCH_SIZE, n)]
             bX = X[bidx].to(DEVICE); bM = M[bidx].to(DEVICE); bdt = dt[bidx].to(DEVICE)
@@ -621,11 +704,37 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
             b_do_sat_baseline = do_sat_baseline[bidx].to(DEVICE)
             b_chla_baseline = chla_baseline_all[bidx].to(DEVICE)
             bcond = cond_t[bidx].to(DEVICE) if cond_t is not None else None
+            b_node_idx = node_idx_t[bidx].to(DEVICE) if node_idx_t is not None else None
+            b_gsin = graph_day_sin_t[bidx].to(DEVICE) if graph_day_sin_t is not None else None
+            b_gcos = graph_day_cos_t[bidx].to(DEVICE) if graph_day_cos_t is not None else None
+            b_raf = raf_context_t[bidx].to(DEVICE) if raf_context_t is not None else None
+            b_raf_m = raf_mask_t[bidx].to(DEVICE) if raf_mask_t is not None else None
 
             opt.zero_grad(); opt_ka.zero_grad()
-            do_hat, chla_hat, _, gate = model(bX, bM, bdt, bclim, bsin, bcos, edge_feats_t,
-                                               station_mask=bmask, cond_vec=bcond)
+            if CONTRASTIVE_LAMBDA > 0.0:
+                do_hat, chla_hat, _, gate, z = model(bX, bM, bdt, bclim, bsin, bcos, edge_feats_t,
+                                                      station_mask=bmask, cond_vec=bcond,
+                                                      node_idx=b_node_idx, graph_day_sin=b_gsin,
+                                                      graph_day_cos=b_gcos,
+                                                      raf_context=b_raf, raf_mask=b_raf_m, return_h=True)
+                # Co-TSFA: random augmentation mode per batch; aug forward only
+                # feeds the alignment term (z_aug), not the data loss.
+                aug_mode = "input_only" if torch.rand(1).item() < 0.5 else "input_output"
+                bX_aug, by_aug = L.augment_window(bX, by_do, mode=aug_mode)
+                _, _, _, _, z_aug = model(bX_aug, bM, bdt, bclim, bsin, bcos, edge_feats_t,
+                                          station_mask=bmask, cond_vec=bcond,
+                                          node_idx=b_node_idx, graph_day_sin=b_gsin,
+                                          graph_day_cos=b_gcos,
+                                          raf_context=b_raf, raf_mask=b_raf_m, return_h=True)
+                l_align = L.alignment_loss(z, z_aug, by_do, by_aug)
+            else:
+                do_hat, chla_hat, _, gate = model(bX, bM, bdt, bclim, bsin, bcos, edge_feats_t,
+                                                   station_mask=bmask, cond_vec=bcond,
+                                                   node_idx=b_node_idx, graph_day_sin=b_gsin,
+                                                   graph_day_cos=b_gcos,
+                                                   raf_context=b_raf, raf_mask=b_raf_m)
 
+            do_hat = apply_persist_skip(model, do_hat, b_last, b_last_mask, b_do_sat_baseline, sy_do, do_target)
             mask_do = (bm_do > 0).float()
             l_do = L.masked_weighted_huber(do_hat, by_do, mask_do, bm_do)
             if chla_hat is not None:
@@ -711,6 +820,9 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
+            if CONTRASTIVE_LAMBDA > 0.0:
+                loss = loss + CONTRASTIVE_LAMBDA * l_align
+                align_epoch.append(float(l_align.item()))
             loss.backward()
 
             nn.utils.clip_grad_norm_(model.parameters(), 0.5)
@@ -734,9 +846,13 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
             rel = (prev - tr_loss) / (abs(prev) + 1e-8)
             if rel < conv_tol:
                 conv_reached = True; conv_floor_epoch = epoch
+        align_str = f"  L_align={float(np.mean(align_epoch)):.4f}" if align_epoch else ""
         val_str = ""
         if do_early_stop:
-            val_loss = _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t)
+            val_loss = _eval_data_loss(model, val_batch, edge_feats_t, sy_do, sy_chla, val_cond_t,
+                                        val_node_idx=val_node_idx, val_graph_day_sin=val_graph_day_sin,
+                                        val_graph_day_cos=val_graph_day_cos,
+                                        val_raf_context=val_raf_context, val_raf_mask=val_raf_mask)
             # (b) smoothed criterion: raw val_loss when val_smooth<=0 (exact old
             # behaviour), else an EMA so one lucky-low epoch cannot become best.
             if val_smooth > 0.0:
@@ -762,7 +878,7 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
               f"lambda_fd={lam_fd_use:.5f}  lambda_sat={lam_sat_use:.5f}  "
               f"rms_ema_fd={rms_fd_log:.5f}  rms_ema_sat={rms_sat_log:.5f}  "
               f"DOsat_violation_rate={v:.4f}  frac_fd={frac_fd:.3f}  frac_sat={frac_sat:.3f}  frac_G={frac_G:.3f}"
-              f"{val_str}")
+              f"{align_str}{val_str}")
 
         if do_early_stop and epochs_since_improve >= patience:
             stopping_epoch = epoch + 1
@@ -832,6 +948,7 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
     as train_pistnn.
     """
     model = model.to(DEVICE).float(); model.train()
+    model.enc_chunk = BATCH_SIZE  # encoder memory cap in sequences (see model._encode_chunked)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     k_a_module = L.ReaerationRate().to(DEVICE)
     opt_ka = torch.optim.Adam(k_a_module.parameters(), lr=lr)
@@ -1027,6 +1144,14 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
     return model, violation_history, lambda_history, stop_info
 
 
+def _scale_raf(ctx, msk, sG):
+    """--raf: put the retrieved context in the same scaled space as X_all_s
+    (same Scaler sG), zeroing positions the mask marks as not real."""
+    flat = ctx.reshape(-1, ctx.shape[-1])
+    ctx_s = sG.transform(flat).reshape(ctx.shape).astype(np.float32) * msk
+    return torch.from_numpy(ctx_s).float(), torch.from_numpy(msk).float()
+
+
 def to_tensors(w, edge_dim):
     return (
         torch.from_numpy(w["X"]).float(), torch.from_numpy(w["M"]).float(),
@@ -1099,7 +1224,14 @@ def build_nerrs_reserve_panel(pool_dir, reserve_site_ids, args, log_prefix):
     if len(frames) < 2:
         return None
     df_all = pd.concat(frames, ignore_index=True, sort=False)
-    panel = D.build_station_panel_v3(df_all, station_col="station", train_frac=0.9)
+    # --impute retrieval is not wired into the NERRS multistation reserve
+    # path (no retrieval archive is threaded here, same "not implemented"
+    # carve-out already documented above for --pool-multistation +
+    # --spatial hybridgraph) -- falls back to "none" so this niche
+    # combination degrades gracefully instead of raising.
+    reserve_impute = args.impute if args.impute != "retrieval" else "none"
+    panel = D.build_station_panel_v3(df_all, station_col="station", train_frac=0.9,
+                                      impute=reserve_impute)
     if args.missing == "ffill":
         panel = D.panel_to_ffill_compat(panel)
     stations = panel["stations"]
@@ -1295,7 +1427,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # handoff plan's "1 = current" framing (that describes model_v2/the
     # original paper, not this script's round-1 code, which never used
     # horizon=1 anywhere).
-    phorizons = PRETRAIN_HORIZONS[args.pretrain_horizons]
+    # Compute phorizons from args.horizons_list (overridden from --horizons flag)
+    _hz = list(getattr(args, 'horizons_list', [7, 14]))
+    _ph_map = {"1": [1], "task": _hz, "both": [1] + _hz}
+    phorizons = _ph_map[args.pretrain_horizons]
     # --pool-multistation (additive, flag-guarded): NERRS reserve site_ids
     # present in `lakes` are pulled OUT of the single-station S=1 loop below
     # and instead grouped into per-reserve S>1 panels (built after the main
@@ -1307,6 +1442,23 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         for reserve_ids in NERRS_RESERVES.values():
             multistation_site_ids.update(sid for sid in reserve_ids if sid in lakes)
     all_w = []
+    # `--spatial hybridgraph` (additive): captured only under this flag so
+    # every other arm's memory footprint/behavior is untouched. Each entry
+    # is the full-panel dict for a pool site that produced windows, used
+    # below to fit its harmonic node-feature block (build_roster_node_features
+    # needs the site's own time series, not just its windowed output).
+    site_panels_for_graph = {} if args.spatial == "hybridgraph" else None
+    # --impute retrieval (additive): the pool sites ARE the retrieval
+    # archive's candidate bank -- they are loaded RAW here (impute="none")
+    # regardless of --impute, and the archive is built from them once the
+    # loop below finishes (handoff-plan.md Piece 2: "archive ONCE from
+    # pool panels, at the point where pool windows are assembled"). Every
+    # OTHER --impute mode (ffill/linear/climatology) applies uniformly to
+    # the pool panels too, same as it does to the target at finetune time.
+    # --raf also needs the archive (candidate bank for the retrieved context).
+    raf_mode = getattr(args, "raf", "off")
+    pool_panels_for_retrieval = {} if (args.impute == "retrieval" or raf_mode != "off") else None
+    pool_impute = "none" if args.impute == "retrieval" else args.impute
     for lid in lakes:
         if lid in multistation_site_ids:
             continue
@@ -1316,9 +1468,13 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         df = D.load_pool_site_v3(POOL_DIR, lid) if pool_mode else D.load_lake_v3(dd, lid)
         if df is None or len(df) < 20:
             print(f"  [pretrain] {lid}: no/short data, skipped"); continue
-        panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9)
+        panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9, impute=pool_impute)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
+        if site_panels_for_graph is not None:
+            site_panels_for_graph[lid] = panel
+        if pool_panels_for_retrieval is not None:
+            pool_panels_for_retrieval[lid] = panel
         # phys_params (Kn/Kp/Tref/a) computed here, BEFORE make_windows_v3,
         # only so --chla-target vs_monod_scaled can fit this site's
         # monod_site_scale inside make_windows_v3 (data._fit_monod_site_
@@ -1327,7 +1483,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         # and every other --chla-target mode ignores the resulting
         # monod_site_scale array entirely (all-ones no-op otherwise).
         site_phys_params = D.get_phys_dict(df)
-        w = D.make_windows_v3(panel, D.LOOKBACK, phorizons, window_mode=args.window,
+        w = D.make_windows_v3(panel, D.LOOKBACK, phorizons, window_mode=args.window, target_mode=getattr(args, 'target_mode', 'point'),
                                phys_params=site_phys_params)
         if w is None:
             print(f"  [pretrain] {lid}: <10 windows, skipped"); continue
@@ -1337,6 +1493,17 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         print(f"  [pretrain] {lid}: {w['X'].shape[0]} windows")
     if not all_w:
         raise RuntimeError("pretrain: no source lakes produced windows")
+
+    # --impute retrieval: build the candidate archive once, from every pool
+    # site's own RAW panel (handoff-plan.md Piece 2). Stashed into the
+    # returned dict below so finetune_and_evaluate can extend it per-target.
+    retrieval_archive = None
+    if pool_panels_for_retrieval is not None:
+        retrieval_archive = D.build_retrieval_archive(pool_panels_for_retrieval, None, D.DYN_COLS)
+        print(f"{log_prefix}[impute retrieval] archive built: "
+              f"{len(retrieval_archive['segments'])} candidate segments from "
+              f"{len(pool_panels_for_retrieval)} pool sites")
+        print(f"{log_prefix}RAF mode: {raf_mode}, archive size: {len(retrieval_archive['segments'])}")
 
     if pool_mode and getattr(args, "balance", "median") in ("median", "smote"):
         # D8-style balance: oversample so every body_type|thermal partition
@@ -1352,6 +1519,14 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         # of copying real ones with replacement.
         balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix,
                               mode=getattr(args, "balance", "median"))
+
+    # --raf: attach the retrieved cross-site context to each pooled site's
+    # windows (after balancing, so SMOTE rows get their own retrieval).
+    if raf_mode != "off":
+        _raf_stats = D.attach_raf_context({w["lake_id"]: w for w in all_w}, retrieval_archive, D.DYN_COLS,
+                                           k=1, mode=raf_mode)
+        _tot = sum(a for a, b in _raf_stats.values()); _hit = sum(b for a, b in _raf_stats.values())
+        print(f"{log_prefix}[raf] pretrain windows with retrieved context: {_hit}/{_tot}")
 
     # Pool across lakes (S=1 each) into one batch for the global model.
     def cat(key):
@@ -1435,10 +1610,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
     cond_vecs = None
-    if args.cond in ("global_cond", "archetype"):
+    if args.cond in ("global_cond", "archetype", "archetype_input"):
         cond_list = []
         for w in all_w:
-            if args.cond == "archetype":
+            if args.cond in ("archetype", "archetype_input"):
                 cv = D.cond_vector_for_site_archetype(desc_df, w["lake_id"], cond_stats, morph_stats)
             else:
                 cv = D.cond_vector_for_site(desc_df, w["lake_id"], cond_stats)
@@ -1456,6 +1631,74 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
               "do_saturation_baseline": do_sat_baseline_all, "chla_baseline": chla_baseline_all}
     tensors = to_tensors(packed, edge_dim=2)
     cond_t = torch.from_numpy(cond_vecs).float() if cond_vecs is not None else None
+    raf_ctx_t = raf_msk_t = None
+    if raf_mode != "off":
+        raf_ctx_t, raf_msk_t = _scale_raf(cat("raf_context"), cat("raf_mask"), sG)
+
+    # `--spatial hybridgraph` (additive, reviewer Point 3): build the
+    # PRETRAIN roster -- source pool sites ONLY, no target (leakage rule,
+    # handoff-plan.md decision 8). node_feats/A_phys/A_sim/roster_index are
+    # returned in this function's dict so finetune_and_evaluate can extend
+    # the SAME roster with one target's node(s) later. See
+    # data.build_roster_node_features/build_roster_adjacency and
+    # model.HybridGraphContext.
+    graph_roster = None
+    node_idx_all = graph_sin_all = graph_cos_all = None
+    if args.spatial == "hybridgraph":
+        graph_site_ids = [w["lake_id"] for w in all_w]
+        geo_harm_raw = np.zeros((len(graph_site_ids), len(D.NODE_GEO_COLS) + len(D.NODE_HARMONIC_COLS)),
+                                 dtype=np.float32)
+        geo_harm_raw[:] = np.nan
+        for i, sid in enumerate(graph_site_ids):
+            row = desc_df.loc[sid] if sid in desc_df.index else None
+            lat = float(row["lat"]) if (row is not None and "lat" in desc_df.columns and pd.notna(row.get("lat"))) else None
+            lon = float(row["lon"]) if (row is not None and "lon" in desc_df.columns and pd.notna(row.get("lon"))) else None
+            geo_harm_raw[i, 0] = D.coast_distance_km_proxy(lat, lon)
+            geo_harm_raw[i, 1] = D.climate_zone_proxy(lat)
+            harm = D.fit_node_harmonic_features(site_panels_for_graph[sid], D.DYN_COLS, 0.9,
+                                                 site_panels_for_graph[sid]["stations"])
+            geo_harm_raw[i, 2:] = harm[0]  # S=1 pool panel -> one row
+        source_mask = np.ones(len(graph_site_ids), dtype=bool)  # every pretrain node IS source
+        geo_harm_stats = D.fit_roster_geo_harmonic_stats(geo_harm_raw, source_mask)
+        node_feats_np = D.build_roster_node_features(desc_df, graph_site_ids, cond_stats, morph_stats,
+                                                      geo_harm_raw, geo_harm_stats)
+        # Round-2 fix (archetype-restricted kNN, HYBRIDGRAPH_CLAIM_VERDICT_
+        # 2026-09-09.md addendum): archetype per pool node, the SAME lookup
+        # --cond archetype uses for the FiLM one-hot (desc_df's own
+        # body_type column -- unaffected/untouched otherwise).
+        archetype_of_node = []
+        for sid in graph_site_ids:
+            row = desc_df.loc[sid] if sid in desc_df.index else None
+            bt = row["body_type"] if (row is not None and "body_type" in desc_df.columns) else None
+            archetype_of_node.append(D.body_type_to_archetype(bt))
+        sim_mask = D.sim_feature_index()
+        valid_mask_np = D.build_roster_valid_mask(desc_df, graph_site_ids, cond_stats, morph_stats, geo_harm_raw)
+        # A_phys: pool sites are each their own single-station "source" (no
+        # cross-site physical edges known between unrelated pool lakes/
+        # reserves) -- phys_edge_lookup=None -> A_phys all-zero, A_sim (kNN
+        # similarity, k=3, symmetrized, masked cosine + archetype-restricted
+        # cross-source candidates -- round-2 fix) carries every node's
+        # neighbours. graph_site_ids doubles as source_of_node here: every
+        # pool site id is unique, so it is already its own trivial
+        # single-node "source" -- the cross-source restriction is
+        # automatically satisfied for every pair.
+        A_phys_np, A_sim_np = D.build_roster_adjacency(node_feats_np, graph_site_ids, phys_edge_lookup=None, k=3,
+                                                        archetype_of_node=archetype_of_node,
+                                                        sim_mask=sim_mask, valid_mask=valid_mask_np)
+        roster_index = {sid: i for i, sid in enumerate(graph_site_ids)}
+        node_idx_all = np.array([roster_index[w["lake_id"]] for w in all_w for _ in range(w["X"].shape[0])],
+                                 dtype=np.int64)
+        graph_sin_all = sin_all[:, 0, -1].astype(np.float32)   # S=1 pool windows: station 0, last lookback day
+        graph_cos_all = cos_all[:, 0, -1].astype(np.float32)
+        graph_roster = {"site_ids": graph_site_ids, "roster_index": roster_index,
+                         "node_feats": node_feats_np, "A_phys": A_phys_np, "A_sim": A_sim_np,
+                         "geo_harm_stats": geo_harm_stats, "valid_mask": valid_mask_np,
+                         "archetype_of_node": archetype_of_node}
+        max_degree = int(A_sim_np.sum(axis=1).max()) if len(graph_site_ids) else 0
+        print(f"{log_prefix}[hybridgraph] pretrain roster: N={len(graph_site_ids)} nodes "
+              f"(source pool only, no target -- leakage rule) k=3 max_degree={max_degree} "
+              f"F={node_feats_np.shape[1]} (ARCHETYPE_COND_DIM={D.ARCHETYPE_COND_DIM} + "
+              f"geo/harmonic={node_feats_np.shape[1] - D.ARCHETYPE_COND_DIM})")
 
     # Early-stop validation split: random val_frac slice of the pooled
     # window pool (no chronological meaning across concatenated lakes).
@@ -1469,6 +1712,19 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     train_cond_t = cond_t[tr_idx] if cond_t is not None else None
     val_tensors = tuple(t[va_idx] for t in tensors) if len(va_idx) > 0 else None
     val_cond_t = cond_t[va_idx] if (cond_t is not None and len(va_idx) > 0) else None
+    train_raf_ctx = train_raf_msk = val_raf_ctx = val_raf_msk = None
+    if raf_ctx_t is not None:
+        train_raf_ctx = raf_ctx_t[tr_idx]; train_raf_msk = raf_msk_t[tr_idx]
+        if len(va_idx) > 0:
+            val_raf_ctx = raf_ctx_t[va_idx]; val_raf_msk = raf_msk_t[va_idx]
+    train_node_idx_t = train_gsin_t = train_gcos_t = val_node_idx_t = val_gsin_t = val_gcos_t = None
+    if node_idx_all is not None:
+        node_idx_t_full = torch.from_numpy(node_idx_all).long()
+        gsin_t_full = torch.from_numpy(graph_sin_all).float()
+        gcos_t_full = torch.from_numpy(graph_cos_all).float()
+        train_node_idx_t = node_idx_t_full[tr_idx]; train_gsin_t = gsin_t_full[tr_idx]; train_gcos_t = gcos_t_full[tr_idx]
+        if len(va_idx) > 0:
+            val_node_idx_t = node_idx_t_full[va_idx]; val_gsin_t = gsin_t_full[va_idx]; val_gcos_t = gcos_t_full[va_idx]
 
     set_seed(args.seed)
     heads = "dual" if args.chla == "on" else "do_only"
@@ -1504,7 +1760,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
                       f"skipped (no S>1 structure)")
                 continue
             panel_r, edge_feats_r, stations_r = built
-            w_r = D.make_windows_v3(panel_r, D.LOOKBACK, phorizons, window_mode=args.window)
+            w_r = D.make_windows_v3(panel_r, D.LOOKBACK, phorizons, window_mode=args.window, target_mode=getattr(args, 'target_mode', 'point'))
             if w_r is None:
                 print(f"{log_prefix}NERRS reserve {reserve_name}: <10 windows, skipped")
                 continue
@@ -1547,12 +1803,12 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
                 y_chla_log_s_r = sy_chla.transform(y_chla_anomaly_r.reshape(-1, 1)).reshape(y_chla_anomaly_r.shape).astype(np.float32)
 
             cond_t_r = None
-            if args.cond in ("global_cond", "archetype"):
+            if args.cond in ("global_cond", "archetype", "archetype_input"):
                 # Per-station cond vector (each reserve station is its own
                 # site_id/row in desc_df, same as the S=1 pool loop above --
                 # NOT one vector broadcast across all stations).
                 stat_to_sid = {sid.replace("nerrs_", ""): sid for sid in ids_here}
-                if args.cond == "archetype":
+                if args.cond in ("archetype", "archetype_input"):
                     cond_per_station = np.stack(
                         [D.cond_vector_for_site_archetype(desc_df, stat_to_sid.get(s, s), cond_stats, morph_stats)
                          for s in stations_r], axis=0).astype(np.float32)  # [S, cond_dim]
@@ -1597,44 +1853,84 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         # at S=1, where PhysAdvectiveDiffusion is exact identity regardless
         # of body_type, see test_phys_arm/test_pool_multistation_panel).
         model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
-                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
+                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond in ("archetype", "archetype_input") else D.COND_DIM),
                               edge_dim=2, spatial=args.spatial,
-                              use_film=(args.cond in ("global_cond", "archetype")), heads=heads,
-                              n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary")
+                              use_film=(args.cond in ("global_cond", "archetype")), cond_as_input=(args.cond == "archetype_input"), heads=heads,
+                              n_horizons=len(phorizons), dt_cap=args.dt_cap, body_type="estuary",
+                          hidden=getattr(args, 'hidden', 64), n_gru_layers=getattr(args, 'n_gru_layers', 2), dropout=getattr(args, 'dropout', 0.0),
+                          raf_mode=getattr(args, 'raf', 'off'),
+                          encoder_type=getattr(args, 'encoder', 'gru'), patch_size=getattr(args, 'patch_size', 7), persist_skip=(getattr(args, 'persist_skip', 'off') == 'on'), input_mode=('interp' if getattr(args, 'missing', 'd9') == 'interp' else 'd9'))
         model.set_gate_frozen(len(groups) <= 1)
         model, viol_hist, lam_hist, stop_info = train_pistnn_multigroup(
             model, groups, sy_do, sy_chla, epochs_p1, LR_PRETRAIN, phase=1,
             lambda_mode=args.lam, chla_mode=args.chla, log_prefix=log_prefix, horizons=phorizons,
             early_stop=args.early_stop, patience=args.patience, seed=args.seed,
             do_target=args.do_target, chla_target=args.chla_target)
+        # NOTE: --pool-multistation + --spatial hybridgraph together is NOT
+        # implemented (graph_roster stays None) -- see run.py module notes;
+        # every other --pool-multistation combination is untouched.
         return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
                 "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
-                "stop_info": stop_info}
+                "stop_info": stop_info, "graph_roster": None, "retrieval_archive": retrieval_archive}
 
+    # `--spatial hybridgraph` (additive, reviewer Point 3): UNLIKE every
+    # other spatial arm, hybridgraph is a CONTEXT module (feeds FiLM), not
+    # an S-dimension coupling operator, and the whole point of this design
+    # (handoff-plan.md) is that it trains AT PRETRAINING -- every source-
+    # pool node has kNN similarity neighbours there, unlike the S=1
+    # per-source panels that starved every other spatial arm of gradient.
+    # So D4's "phase 1 has no spatial structure" is deliberately NOT
+    # applied to this one arm; every other value of --spatial still forces
+    # spatial="off" below, byte-identical to before.
+    pretrain_spatial = "hybridgraph" if args.spatial == "hybridgraph" else "off"
     model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
-                          cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
-                          edge_dim=2, spatial="off",
-                          use_film=(args.cond in ("global_cond", "archetype")), heads=heads,
-                          n_horizons=len(phorizons), dt_cap=args.dt_cap)
+                          cond_dim=(D.ARCHETYPE_COND_DIM if args.cond in ("archetype", "archetype_input") else D.COND_DIM),
+                          edge_dim=2, spatial=pretrain_spatial,
+                          use_film=(args.cond in ("global_cond", "archetype")), cond_as_input=(args.cond == "archetype_input"), heads=heads,
+                          n_horizons=len(phorizons), dt_cap=args.dt_cap,
+                          graph_node_features=(graph_roster["node_feats"].shape[1] if graph_roster else 1),
+                          graph_ctx_init=args.graph_ctx_init, graph_ctx_norm=args.graph_ctx_norm,
+                          hidden=getattr(args, 'hidden', 64), n_gru_layers=getattr(args, 'n_gru_layers', 2), dropout=getattr(args, 'dropout', 0.0),
+                          raf_mode=getattr(args, 'raf', 'off'),
+                          encoder_type=getattr(args, 'encoder', 'gru'), patch_size=getattr(args, 'patch_size', 7), persist_skip=(getattr(args, 'persist_skip', 'off') == 'on'), input_mode=('interp' if getattr(args, 'missing', 'd9') == 'interp' else 'd9'))
     # Phase 1 has NO spatial structure by design (D4: "Phase 1 learns the
     # temporal, site-agnostic process") -- spatial is always off in pretrain
     # regardless of --spatial, which governs phase 2 only. This already
     # satisfies F1(a) (D10 follow-up): with spatial="off" there is no
     # StationAttentionGated module at all (model.attn is None), so
     # pretraining is structurally, unconditionally spatial-free -- no gate
-    # parameter exists to freeze.
+    # parameter exists to freeze. (hybridgraph is the one documented
+    # exception, see comment above.)
     # (phys_params_pooled/_load_fn computed earlier, alongside the chla
     # baseline -- reused here unchanged.)
+    if graph_roster is not None:
+        model.graph.set_roster(torch.from_numpy(graph_roster["node_feats"]).float(),
+                                torch.from_numpy(graph_roster["A_phys"]).float(),
+                                torch.from_numpy(graph_roster["A_sim"]).float())
+        alpha_val = torch.sigmoid(model.graph.alpha).item()
+        print(f"{log_prefix}[hybridgraph] alpha(sigmoid)={alpha_val:.4f}  "
+              f"N={model.graph.n_nodes}  k=3  d_ctx={model.graph.d_ctx}")
     model, viol_hist, lam_hist, stop_info = train_pistnn(
         model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params_pooled,
         epochs_p1, LR_PRETRAIN, phase=1, cond_t=train_cond_t, lambda_mode=args.lam, chla_mode=args.chla,
         log_prefix=log_prefix, horizons=phorizons,
         val_batch=val_tensors, val_cond_t=val_cond_t, early_stop=args.early_stop, patience=args.patience,
-        do_target=args.do_target, chla_target=args.chla_target)
+        do_target=args.do_target, chla_target=args.chla_target,
+        node_idx_t=train_node_idx_t, graph_day_sin_t=train_gsin_t, graph_day_cos_t=train_gcos_t,
+        val_node_idx=val_node_idx_t, val_graph_day_sin=val_gsin_t, val_graph_day_cos=val_gcos_t,
+        raf_context_t=train_raf_ctx, raf_mask_t=train_raf_msk,
+        val_raf_context=val_raf_ctx, val_raf_mask=val_raf_msk)
 
-    return {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
-            "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
-            "stop_info": stop_info}
+    if graph_roster is not None:
+        alpha_val = torch.sigmoid(model.graph.alpha).item()
+        _cs = getattr(model.graph, "ctx_scale", None)
+        _cs_txt = f"  post-train ctx_scale={float(_cs.item()):.4f}" if _cs is not None else ""
+        print(f"{log_prefix}[hybridgraph] post-train alpha(sigmoid)={alpha_val:.4f}{_cs_txt}")
+
+    out = {"state_dict": model.state_dict(), "sG": sG, "sy_do": sy_do, "sy_chla": sy_chla,
+           "heads": heads, "viol_hist": viol_hist, "lam_hist": lam_hist, "pretrain_horizons": phorizons,
+           "stop_info": stop_info, "graph_roster": graph_roster, "retrieval_archive": retrieval_archive}
+    return out
 
 
 # ---------------------------------------------------------------------
@@ -1667,7 +1963,37 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         else:
             tgt_base = base
 
-        panel = D.build_station_panel_v3(df, station_col, train_frac=0.9)
+        if args.impute == "retrieval":
+            # --impute retrieval at finetune time (handoff-plan.md Piece 2):
+            # build the RAW target panel first (impute="none" -- needed both
+            # as the thing that gets filled and, truncated to its own
+            # train-split calendar, as the archive addition), extend a
+            # per-target COPY of the pretrain archive with that train-split
+            # slice (never the test tail -- leakage rule), then retrieval-
+            # fill the raw panel against that extended archive, excluding
+            # this target's own site_key from scoring so it can never
+            # retrieve itself.
+            panel = D.build_station_panel_v3(df, station_col, train_frac=0.9, impute="none")
+            T_raw = panel["X"].shape[1]
+            cut = int(round(T_raw * 0.9))
+            target_train_panel = {"X": panel["X"][:, :cut, :], "M": panel["M"][:, :cut, :],
+                                   "stations": panel["stations"]}
+            archive_t = {"segments": list((tgt_base.get("retrieval_archive") or {}).get("segments", []))}
+            D.extend_retrieval_archive(archive_t, name, target_train_panel, D.DYN_COLS)
+            X_imp, impute_log = D.impute_panel_retrieval(panel["X"], panel["M"], panel["dates"],
+                                                           archive_t, D.DYN_COLS, k=args.impute_k,
+                                                           exclude_site=name)
+            panel["X"] = X_imp
+            panel["impute_log"] = impute_log
+            if impute_log:
+                src_counts = Counter(e["source_site"] for e in impute_log)
+                print(f"  [finetune] {name}: [impute retrieval] filled {len(impute_log)} windows "
+                      f"from sites: {dict(src_counts)}")
+            else:
+                print(f"  [finetune] {name}: [impute retrieval] no windows filled "
+                      f"(no fillable gaps or no scoring candidates)")
+        else:
+            panel = D.build_station_panel_v3(df, station_col, train_frac=0.9, impute=args.impute)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
         # phys_params (Kn/Kp/Tref/a) computed here, BEFORE make_windows_v3
@@ -1677,7 +2003,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # scale needs Kn/Kp/Tref/a). Reused unchanged at the train_pistnn
         # call further down, exactly as before.
         phys_params = D.get_phys_dict(df)
-        w = D.make_windows_v3(panel, D.LOOKBACK, D.HORIZONS, window_mode=args.window,
+        w = D.make_windows_v3(panel, D.LOOKBACK, args.horizons_list, window_mode=args.window, target_mode=getattr(args, 'target_mode', 'point'),
                                phys_params=phys_params)
         if w is None:
             print(f"  [finetune] {name}: <10 windows, skipped"); continue
@@ -1721,7 +2047,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         Xtr = X_f[trainval_idx]; Xte = X_f[test_idx]
         sG = Scaler().fit(Xtr.reshape(-1, Xtr.shape[-1]))
         Xtr_s = sG.transform(Xtr.reshape(-1, Xtr.shape[-1])).reshape(Xtr.shape).astype(np.float32)
-        Xte_s = sG.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
+        if getattr(args, "scale_mode", "train_only") == "per_split":
+            sG_test = Scaler().fit(Xte.reshape(-1, Xte.shape[-1]))
+            Xte_s = sG_test.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
+        else:
+            Xte_s = sG.transform(Xte.reshape(-1, Xte.shape[-1])).reshape(Xte.shape).astype(np.float32)
         X_all_s = np.concatenate([Xtr_s, Xte_s], axis=0)
 
         # (phys_params computed earlier, right before make_windows_v3 --
@@ -1772,17 +2102,17 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
         cond_t = None
-        if args.cond in ("global_cond", "archetype"):
+        if args.cond in ("global_cond", "archetype", "archetype_input"):
             cond_id_fn = TARGET_COND_ID.get(name, lambda s: None)
             drain_by_station = None
             if name == "Ohio":
                 drain_by_station = df.groupby(station_col)["drain_area_sqmi"].first().to_dict()
-            cond_dim_here = D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM
+            cond_dim_here = D.ARCHETYPE_COND_DIM if args.cond in ("archetype", "archetype_input") else D.COND_DIM
             cond_arr = np.zeros((len(stations), cond_dim_here), dtype=np.float32)
             for si, s in enumerate(stations):
                 site_id = cond_id_fn(s)
                 da = drain_by_station.get(s) if drain_by_station else None
-                if args.cond == "archetype":
+                if args.cond in ("archetype", "archetype_input"):
                     cond_arr[si] = D.cond_vector_for_site_archetype(
                         desc_df, site_id, cond_stats, morph_stats,
                         drain_area_sqmi=da, drain_area_stats=ohio_drain_stats)
@@ -1805,14 +2135,132 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         def sub(idx):
             return tuple(t[idx] for t in tensors_all)
 
+        # --raf (finetune): retrieve from the pretrain archive extended with
+        # THIS target's train-split-only panel (never the test tail). Windows
+        # are cross-site only, so the target's own segments are never picked.
+        raf_mode = getattr(args, "raf", "off")
+        raf_ctx_full = raf_msk_full = None
+        if raf_mode != "off":
+            T_raw_r = panel["X"].shape[1]
+            cut_r = int(round(T_raw_r * 0.9))
+            archive_raf = {"segments": list((tgt_base.get("retrieval_archive") or {}).get("segments", []))}
+            D.extend_retrieval_archive(archive_raf, name, {"X": panel["X"][:, :cut_r, :], "M": panel["M"][:, :cut_r, :],
+                                                           "stations": panel["stations"]}, D.DYN_COLS)
+            print(f"  [finetune] {name}: RAF mode: {raf_mode}, archive size: {len(archive_raf['segments'])}")
+            _st = D.attach_raf_context({name: w}, archive_raf, D.DYN_COLS, k=1, mode=raf_mode)
+            print(f"  [finetune] {name}: [raf] windows*stations with retrieved context: {_st[name][1]}/{_st[name][0]}")
+            raf_ctx_full, raf_msk_full = _scale_raf(w["raf_context"], w["raf_mask"], sG)
+
+        # `--spatial hybridgraph` (additive, reviewer Point 3): fine-tune
+        # roster = pretrain's source pool + THIS ONE target's node(s)
+        # (leakage rule -- targets never share a graph; source rows frozen
+        # below). Built from tgt_base["graph_roster"] (None for --cond
+        # partition's per-bucket bases and for --pool-multistation combined
+        # with hybridgraph -- neither is implemented; hybridgraph silently
+        # falls back to no graph context there, same as if --spatial were
+        # "off", rather than crashing).
+        ft_graph = None
+        pretrain_roster = tgt_base.get("graph_roster")
+        if args.spatial == "hybridgraph" and pretrain_roster is not None:
+            cond_id_fn = TARGET_COND_ID.get(name, lambda s: None)
+            tgt_site_ids = [cond_id_fn(s) or f"{name}_{s}" for s in stations]
+            geo_harm_raw_t = np.zeros((len(stations), len(D.NODE_GEO_COLS) + len(D.NODE_HARMONIC_COLS)),
+                                       dtype=np.float32)
+            for si, s in enumerate(stations):
+                latlon = coords.get(s) if coords else None
+                lat, lon = (latlon if latlon is not None else (None, None))
+                geo_harm_raw_t[si, 0] = D.coast_distance_km_proxy(lat, lon)
+                geo_harm_raw_t[si, 1] = D.climate_zone_proxy(lat)
+            geo_harm_raw_t[:, 2:] = D.fit_node_harmonic_features(panel, D.DYN_COLS, 0.9, stations)
+            # Round-2 fix (fetch Mendota + lake morphology, plan item 4):
+            # desc_df_graph is desc_df with target_station_morphology.csv's
+            # MORPH_COLS merged in (new rows for target ids desc_df doesn't
+            # already have -- e.g. every id when --pretrain-pool is set).
+            # Used ONLY for this node-feature build, never for the FiLM
+            # cond_vec (cond_arr above) or resolve_body_type -- desc_df
+            # itself is untouched, so the FiLM/--spatial off paths stay
+            # byte-identical (see data.merge_target_morphology's docstring).
+            morph_csv = POOL_DIR / "target_station_morphology.csv"
+            desc_df_graph = D.merge_target_morphology(desc_df, D.load_target_morphology(morph_csv)) \
+                if morph_csv.exists() else desc_df
+            node_feats_t = D.build_roster_node_features(
+                desc_df_graph, tgt_site_ids, cond_stats, morph_stats, geo_harm_raw_t,
+                pretrain_roster["geo_harm_stats"])  # SOURCE stats (decision 8), not re-fit
+            node_feats_full = np.concatenate([pretrain_roster["node_feats"], node_feats_t], axis=0)
+            source_of_node_full = list(pretrain_roster["site_ids"]) + [f"__target_{name}"] * len(stations)
+
+            # Round-2 fix (archetype-restricted kNN): archetype per node,
+            # the SAME lookup --cond archetype uses -- pool nodes' archetype
+            # was already computed and stored on pretrain_roster; this
+            # target's single archetype (resolve_body_type's majority vote,
+            # exactly what the FiLM one-hot for this target already uses)
+            # repeated once per station.
+            target_body_type = resolve_body_type(name, stations, desc_df)
+            if target_body_type is None:
+                # Review fix (2026-09-09): under --pretrain-pool, desc_df is the
+                # POOL descriptor (no target rows) so the lookup above returns
+                # None and the archetype restriction silently switched off for
+                # every target. site_descriptors_v3 is the single source of
+                # truth for target body types (same file build_edge_feats_for_
+                # target uses); consult it as the fallback.
+                _v3 = DATA_DIR / "site_descriptors_v3.csv"
+                if _v3.exists():
+                    target_body_type = resolve_body_type(name, stations, D.load_site_descriptors(_v3))
+            target_archetype = D.body_type_to_archetype(target_body_type)
+            archetype_of_node_full = list(pretrain_roster.get("archetype_of_node", [])) \
+                + [target_archetype] * len(stations)
+            sim_mask = D.sim_feature_index()
+            valid_mask_t = D.build_roster_valid_mask(desc_df_graph, tgt_site_ids, cond_stats, morph_stats,
+                                                      geo_harm_raw_t)
+            valid_mask_full = np.concatenate([pretrain_roster["valid_mask"], valid_mask_t], axis=0) \
+                if "valid_mask" in pretrain_roster else None
+
+            def _phys_lookup(src, idxs, _edge_feats=edge_feats):
+                if src != f"__target_{name}" or len(idxs) < 2:
+                    return None
+                return _edge_feats[:, :, 0]  # this target's own distance channel, within-target only
+
+            # source_of_node_full already groups this target's stations
+            # under ONE source id (f"__target_{name}") -- the cross-source
+            # candidate rule therefore excludes this target's own siblings
+            # automatically (they are A_phys's job via _phys_lookup above).
+            A_phys_full, A_sim_full = D.build_roster_adjacency(
+                node_feats_full, source_of_node_full, phys_edge_lookup=_phys_lookup, k=3,
+                archetype_of_node=(archetype_of_node_full if len(archetype_of_node_full) == len(source_of_node_full)
+                                    else None),
+                sim_mask=sim_mask, valid_mask=valid_mask_full)
+            n_pool_nodes = len(pretrain_roster["site_ids"])
+            roster_index_ft = {sid: i for i, sid in enumerate(pretrain_roster["site_ids"] + tgt_site_ids)}
+            frozen_mask = np.zeros(len(roster_index_ft), dtype=bool)
+            frozen_mask[:n_pool_nodes] = True  # source rows frozen; target rows trainable
+            node_idx_row = np.array([roster_index_ft[sid] for sid in tgt_site_ids], dtype=np.int64)  # [S]
+            ft_graph = {"node_feats": node_feats_full, "A_phys": A_phys_full, "A_sim": A_sim_full,
+                        "frozen_mask": frozen_mask, "node_idx_row": node_idx_row,
+                        "n_features": node_feats_full.shape[1],
+                        "site_ids": pretrain_roster["site_ids"] + tgt_site_ids}
+            max_degree_ft = int(A_sim_full.sum(axis=1).max()) if A_sim_full.shape[0] else 0
+            print(f"  [finetune-{name}] [hybridgraph] max_degree={max_degree_ft} "
+                  f"target_archetype={target_archetype}")
+            nbr_rows = A_sim_full[n_pool_nodes: n_pool_nodes + len(stations)]
+            for si, sid in enumerate(tgt_site_ids):
+                nbr_idx = np.where(nbr_rows[si] > 0)[0]
+                nbr_names = [ft_graph["site_ids"][j] for j in nbr_idx]
+                print(f"  [finetune-{name}] [hybridgraph] {sid} similarity neighbours: {nbr_names}")
+
         set_seed(args.seed)
         heads = tgt_base["heads"]
         model = PISTNN_ST_v3(n_dyn_channels=D.N_DYN,
-                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond == "archetype" else D.COND_DIM),
+                              cond_dim=(D.ARCHETYPE_COND_DIM if args.cond in ("archetype", "archetype_input") else D.COND_DIM),
                               edge_dim=edge_dim, spatial=args.spatial,
-                              use_film=(args.cond in ("global_cond", "archetype")), heads=heads, dt_cap=args.dt_cap,
+                              use_film=(args.cond in ("global_cond", "archetype")), cond_as_input=(args.cond == "archetype_input"), heads=heads, dt_cap=args.dt_cap,
                               body_type=resolve_body_type(name, stations, desc_df),
-                              spatial_gate_init=args.spatial_gate_init)
+                              spatial_gate_init=args.spatial_gate_init,
+                              graph_node_features=(ft_graph["n_features"] if ft_graph else 1),
+                              graph_ctx_init=args.graph_ctx_init, graph_ctx_norm=args.graph_ctx_norm,
+                          hidden=getattr(args, 'hidden', 64), n_gru_layers=getattr(args, 'n_gru_layers', 2), dropout=getattr(args, 'dropout', 0.0),
+                          raf_mode=getattr(args, 'raf', 'off'),
+                          encoder_type=getattr(args, 'encoder', 'gru'), patch_size=getattr(args, 'patch_size', 7), persist_skip=(getattr(args, 'persist_skip', 'off') == 'on'), input_mode=('interp' if getattr(args, 'missing', 'd9') == 'interp' else 'd9'),
+                          n_horizons=len(args.horizons_list))
         # Load the pretrained encoder/heads (strict=False: the fine-tune
         # model may add a StationAttentionGated/FiLM module the pretrain
         # model never had -- D4/D5's whole point is that phase 2 starts
@@ -1841,30 +2289,74 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # carry an attn.gate key).
         model.set_gate_frozen(len(stations) == 1)
 
+        if ft_graph is not None:
+            model.graph.set_roster(torch.from_numpy(ft_graph["node_feats"]).float(),
+                                    torch.from_numpy(ft_graph["A_phys"]).float(),
+                                    torch.from_numpy(ft_graph["A_sim"]).float(),
+                                    frozen_mask=ft_graph["frozen_mask"])
+            alpha_val = torch.sigmoid(model.graph.alpha).item()
+            print(f"  [finetune-{name}] [hybridgraph] alpha(sigmoid)={alpha_val:.4f}  "
+                  f"N={model.graph.n_nodes}  k=3  d_ctx={model.graph.d_ctx}")
+
+        node_idx_full = gsin_full = gcos_full = None
+        if ft_graph is not None:
+            node_idx_full = torch.from_numpy(np.tile(ft_graph["node_idx_row"][None, :], (n, 1))).long()
+            gsin_full = torch.from_numpy(w["day_sin"][:, :, -1]).float()
+            gcos_full = torch.from_numpy(w["day_cos"][:, :, -1]).float()
+
         train_tensors = sub(train_idx)
         cond_train = cond_t_full[train_idx] if cond_t_full is not None else None
         val_tensors = sub(val_idx) if len(val_idx) > 0 else None
         cond_val = cond_t_full[val_idx] if (cond_t_full is not None and len(val_idx) > 0) else None
+        train_raf = raf_ctx_full[train_idx] if raf_ctx_full is not None else None
+        train_raf_m = raf_msk_full[train_idx] if raf_msk_full is not None else None
+        val_raf = raf_ctx_full[val_idx] if (raf_ctx_full is not None and len(val_idx) > 0) else None
+        val_raf_m = raf_msk_full[val_idx] if (raf_msk_full is not None and len(val_idx) > 0) else None
+        train_node_idx = node_idx_full[train_idx] if node_idx_full is not None else None
+        train_gsin = gsin_full[train_idx] if gsin_full is not None else None
+        train_gcos = gcos_full[train_idx] if gcos_full is not None else None
+        val_node_idx_ = node_idx_full[val_idx] if (node_idx_full is not None and len(val_idx) > 0) else None
+        val_gsin_ = gsin_full[val_idx] if (gsin_full is not None and len(val_idx) > 0) else None
+        val_gcos_ = gcos_full[val_idx] if (gcos_full is not None and len(val_idx) > 0) else None
         # (phys_params computed earlier, alongside the chla baseline --
         # reused here unchanged.)
         epochs_p2 = args.max_epochs_p2 if args.early_stop else args.epochs_p2
         model, viol_hist, lam_hist, stop_info = train_pistnn(
             model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
             epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
-            chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=D.HORIZONS,
+            chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=args.horizons_list,
             val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
             spatial_lr=args.spatial_lr, min_epochs=args.min_epochs, val_smooth=args.val_smooth,
             conv_tol=args.conv_tol, conv_window=args.conv_window, do_target=args.do_target,
-            chla_target=args.chla_target)
+            chla_target=args.chla_target,
+            node_idx_t=train_node_idx, graph_day_sin_t=train_gsin, graph_day_cos_t=train_gcos,
+            val_node_idx=val_node_idx_, val_graph_day_sin=val_gsin_, val_graph_day_cos=val_gcos_,
+            raf_context_t=train_raf, raf_mask_t=train_raf_m, val_raf_context=val_raf, val_raf_mask=val_raf_m)
 
         model.eval()
         test_tensors = sub(test_idx)
         cond_test = cond_t_full[test_idx] if cond_t_full is not None else None
+        test_node_idx = node_idx_full[test_idx] if node_idx_full is not None else None
+        test_gsin = gsin_full[test_idx] if gsin_full is not None else None
+        test_gcos = gcos_full[test_idx] if gcos_full is not None else None
         with torch.no_grad():
-            do_hat, chla_hat, _, _ = model(test_tensors[0], test_tensors[1], test_tensors[2],
-                                            test_tensors[3], test_tensors[4], test_tensors[5],
-                                            torch.from_numpy(edge_feats).float(),
-                                            station_mask=test_tensors[6], cond_vec=cond_test)
+            # Device fix (2026-09-09): DEVICE was hardcoded cpu until now, so this
+            # final forward never ran on CUDA. Inputs -> DEVICE for the call; the
+            # two outputs come straight back to cpu so the numpy post-processing
+            # below is unchanged.
+            _dv = lambda t: t.to(DEVICE) if t is not None else None
+            do_hat, chla_hat, _, _ = model(_dv(test_tensors[0]), _dv(test_tensors[1]), _dv(test_tensors[2]),
+                                            _dv(test_tensors[3]), _dv(test_tensors[4]), _dv(test_tensors[5]),
+                                            torch.from_numpy(edge_feats).float().to(DEVICE),
+                                            station_mask=_dv(test_tensors[6]), cond_vec=_dv(cond_test),
+                                            node_idx=_dv(test_node_idx), graph_day_sin=_dv(test_gsin),
+                                            graph_day_cos=_dv(test_gcos),
+                                            raf_context=_dv(raf_ctx_full[test_idx]) if raf_ctx_full is not None else None,
+                                            raf_mask=_dv(raf_msk_full[test_idx]) if raf_msk_full is not None else None)
+            do_hat = apply_persist_skip(model, do_hat, _dv(test_tensors[18]), _dv(test_tensors[19]),
+                                        _dv(test_tensors[20]), sy_do, args.do_target)
+            do_hat = do_hat.cpu()
+            chla_hat = chla_hat.cpu() if chla_hat is not None else None
             # to_tensors' last two positions are (do_saturation_baseline,
             # chla_baseline) -- test_tensors[-2]/[-1] respectively.
             if args.do_target == "absolute":
@@ -1896,7 +2388,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         ] + ([("CHLA", w["y_chla"], chla_hat_raw, w["m_chla"])] if chla_hat is not None else []):
             y_true_te = y_true_all[test_idx]; m_te = m_all[test_idx]
             clim_ref_te = clim_ref_all[test_idx] if (var == "CHLA" and clim_ref_all is not None) else None
-            for hi, H in enumerate(D.HORIZONS):
+            for hi, H in enumerate(args.horizons_list):
                 valid = m_te[:, :, hi] > 0
                 yt = y_true_te[:, :, hi][valid]; yp = y_hat[:, :, hi][valid]
                 if len(yt) < 2:
@@ -1924,6 +2416,22 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                             acc = float(np.corrcoef(pred_anom, obs_anom)[0, 1])
                     row["ACC"] = round(acc, 4) if not np.isnan(acc) else float("nan")
                     acc_str = f" ACC={row['ACC']:.4f}" if not np.isnan(acc) else " ACC=nan"
+                if var == "DO":
+                    # Persistence baseline (diagnostic only): forecast = last REAL
+                    # DO in the lookback, scored on the same test cells where that
+                    # last value is real.
+                    lo = w["do_last_obs"][test_idx]; lm = w["do_last_mask"][test_idx] > 0
+                    pv = valid & lm
+                    if pv.sum() >= 2:
+                        yt_p = y_true_te[:, :, hi][pv]; yp_p = lo[pv]; ym_p = y_hat[:, :, hi][pv]
+                        sst = float(np.sum((yt_p - yt_p.mean()) ** 2))
+                        r2_p = float(1 - np.sum((yt_p - yp_p) ** 2) / sst) if sst > 0 else float("nan")
+                        r2_m = float(1 - np.sum((yt_p - ym_p) ** 2) / sst) if sst > 0 else float("nan")
+                        rmse_p = float(np.sqrt(np.mean((yt_p - yp_p) ** 2)))
+                        row["R2_persist"] = round(r2_p, 4); row["R2_model_same_cells"] = round(r2_m, 4)
+                        row["RMSE_persist"] = round(rmse_p, 4)
+                        print(f"    {name} {var} H={H}d: PERSIST R2={r2_p:.4f} RMSE={rmse_p:.4f} vs MODEL R2={r2_m:.4f} "
+                              f"on N={int(pv.sum())} cells with real last obs")
                 rows.append(row)
                 print(f"    {name} {var} H={H}d: R2={r2:.4f} RMSE={rmse:.4f} N={len(yt)} "
                       f"violation_rate={final_viol:.4f}{acc_str}")
@@ -1939,8 +2447,13 @@ def _git_rev():
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree", "phys"], default="gated")
-    ap.add_argument("--cond", choices=["partition", "global", "global_cond", "archetype"], default="global_cond")
+    ap.add_argument("--spatial", choices=["off", "gated", "flow", "flowfree", "phys", "hybridgraph"],
+                    default="gated")
+    ap.add_argument("--cond", choices=["partition", "global", "global_cond", "archetype", "archetype_input"], default="global_cond")
+    # archetype_input (2026-09-11, FiLM-redundancy ablation): the SAME 19-dim archetype
+    # descriptor as --cond archetype, but appended as constant extra input channels on
+    # every lookback day instead of driving FiLM. Third arm of: global (no site info)
+    # vs archetype_input (type as plain input) vs archetype (FiLM).
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
     ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
     # Transfer indispensability arm: discard phase-1 weights, train each
@@ -1951,7 +2464,32 @@ def parse_args():
     # for sparsely sampled targets (Tolo median gap 23 d saturates a 14 d cap).
     ap.add_argument("--dt-cap", type=float, default=None)
     ap.add_argument("--chla", choices=["on", "off"], default="on")
-    ap.add_argument("--missing", choices=["d9", "ffill"], default="d9")
+    ap.add_argument("--missing", choices=["d9", "ffill", "interp"], default="d9",
+                    help="d9 = mask + days-since-obs (default); ffill = old no-mask shim; "
+                         "interp = window-local linear interpolation, no gap marker, no days-since-obs")
+    # --impute (additive, handoff-plan.md "retrieval-augmented gap-filling +
+    # classical interpolation comparison"): an OPTIONAL gap-filling front-end
+    # on the daily panel, applied inside build_station_panel_v3 AFTER M/dt/
+    # clim are fixed from the raw calendar -- unlike --missing ffill (which
+    # destroys M/dt), these modes keep M/dt describing the true observation
+    # calendar. Default "none" is byte-identical to pre-flag behavior.
+    # "retrieval" additionally requires the archive built in the pretrain
+    # pool loop (see build_retrieval_archive/extend_retrieval_archive calls
+    # below) -- MI-scored episode retrieval across the pool + the target's
+    # own train split, the paper's cross-water-body spatial-transfer claim.
+    # 2026-10-01: put back window-mean target and per-split scaling (defensible,
+    # reviewers did not object to these specifically; recovering R² without
+    # reintroducing interpolation or physics imputation).
+    ap.add_argument("--target-mode", choices=["point", "window_mean"], default="point",
+                    help="point = value at t+H (current default). window_mean = mean of "
+                         "values from t+1 to t+H (the rejected manuscript's method).")
+    ap.add_argument("--scale-mode", choices=["train_only", "per_split"], default="train_only",
+                    help="train_only = fit scaler on train+val, apply to test (current default). "
+                         "per_split = fit separate scalers on train+val and test (rejected manuscript's method).")
+
+    ap.add_argument("--impute", choices=["none", "ffill", "linear", "climatology", "retrieval"],
+                     default="none")
+    ap.add_argument("--impute-k", dest="impute_k", type=int, default=3)
     # DO anomaly-vs-baseline reparam (additive; default "absolute" is the
     # unmodified paper-reproduction log-DO path, byte-identical). "vs_saturation"
     # (V1) and "vs_saturation_seasonal" (V2) predict DO_raw - do_saturation_baseline
@@ -2008,11 +2546,42 @@ def parse_args():
     # spatial params. Defaults (0.0 / None) reproduce the un-escalated behavior.
     ap.add_argument("--spatial-gate-init", dest="spatial_gate_init", type=float, default=0.0)
     ap.add_argument("--spatial-lr", dest="spatial_lr", type=float, default=None)
+    # hybridgraph mechanism test (2026-09-09): bound the graph context before FiLM.
+    # --graph-ctx-init F -> learnable scalar multiplier on the context, init F (small
+    # NON-zero, e.g. 0.1); --graph-ctx-norm -> LayerNorm the context. Defaults (None /
+    # off) reproduce the round-2 build exactly. See HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md.
+    ap.add_argument("--graph-ctx-init", dest="graph_ctx_init", type=float, default=None)
+    ap.add_argument("--graph-ctx-norm", dest="graph_ctx_norm", action="store_true")
     # B2 round-3: v2-inherited batch/LR were mismatched to v3's window counts.
     # Removing the ~20x padding windows (D9) cut gradient steps ~20x at the
     # same epoch count -- GA (810 windows) got ONE batch/epoch = 100 steps
     # total, and losses were still descending at epoch 100. These expose the
     # knobs so the fix is a flag, not an edit.
+    ap.add_argument("--raf", choices=["off", "channels", "prepend", "dual"], default="off",
+                    help="retrieval-augmented forecasting: attach a top-1 cross-site retrieved episode "
+                         "(cosine, data.attach_raf_context) as extra channels / prepended steps / a second "
+                         "encoder. off = byte-identical to pre-flag.")
+    ap.add_argument("--dropout", type=float, default=0.0,
+                    help="Dropout rate for GRU layers (default 0.0 = no dropout)")
+    ap.add_argument("--hidden", type=int, default=64,
+                    help="GRU hidden dim (default 64; try 128 or 256 for more capacity)")
+    ap.add_argument("--horizons", type=str, default="7,14",
+                    help="Comma-separated forecast horizons in days (default 7,14)")
+    ap.add_argument("--encoder", choices=["gru", "transformer", "patchtst"], default="gru",
+                    help="Temporal encoder (default gru). transformer/patchtst: --hidden IS d_model "
+                         "(GRU d_model = 2*hidden); depth = --n-gru-layers")
+    ap.add_argument("--persist-skip", dest="persist_skip", choices=["off", "on"], default="off",
+                    help="Anchor DO forecast on the last real observation: do_hat += gain_h * last_obs "
+                         "(gain init 1, learned). Default off = byte-identical.")
+    ap.add_argument("--contrastive", choices=["off", "on"], default="off",
+                    help="Co-TSFA latent/output alignment loss (arXiv:2512.11526); default off = no extra forward/loss")
+    ap.add_argument("--contrastive-lambda", dest="contrastive_lambda", type=float, default=0.1,
+                    help="Weight of L_align when --contrastive on (default 0.1)")
+    ap.add_argument("--patch-size", dest="patch_size", type=int, default=7,
+                    help="Patch length for --encoder patchtst (default 7)")
+    ap.add_argument("--n-gru-layers", dest="n_gru_layers", type=int, default=2,
+                    help="Number of GRU layers (default 2)")
+
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     ap.add_argument("--lr-p1", type=float, default=LR_PRETRAIN)
     ap.add_argument("--lr-p2", type=float, default=LR_FINETUNE)
@@ -2063,10 +2632,19 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
+    args.horizons_list = [int(h) for h in args.horizons.split(",")]
+    D.HORIZONS = args.horizons_list
+    D.N_HORIZONS = len(args.horizons_list)
+    # Recompute PRETRAIN_HORIZONS after override so pretrain uses the same horizons
+    # PRETRAIN_HORIZONS recomputed inline at phorizons assignment
     # B2 round-3: rebind the training-scale globals from the CLI so batch size
     # and learning rates are recorded in the results header like every other
     # knob. Defaults reproduce the round-2 behaviour exactly.
     BATCH_SIZE = args.batch_size
+    CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
+    DO_TARGET_MODE = args.do_target
+    if args.persist_skip == "on" and getattr(args, "pool_multistation", False):
+        raise SystemExit("--persist-skip is not wired into --pool-multistation training")
     LR_PRETRAIN = args.lr_p1
     LR_FINETUNE = args.lr_p2
     if args.smoke:
@@ -2091,6 +2669,15 @@ if __name__ == "__main__":
           f"cond={args.cond}  lambda={args.lam}  chla={args.chla}  missing={args.missing}  "
           f"window={args.window}  pretrain_horizons={args.pretrain_horizons}  "
           f"seed={args.seed}\nDevice: {DEVICE}  Data: {DATA_DIR}\n{'='*70}")
+    if args.spatial == "hybridgraph" and (getattr(args, "pool_multistation", False) or args.cond == "partition"):
+        print("WARNING [hybridgraph]: --pool-multistation and --cond partition are NOT wired to the graph; "
+              "this run falls back to NO graph context (equivalent to --spatial off) despite the header. "
+              "Do not report it as a hybridgraph result.")
+
+    if getattr(args, "raf", "off") != "off":
+        if getattr(args, "pool_multistation", False):
+            raise SystemExit("--raf is not implemented with --pool-multistation")
+        print(f"RAF mode: {args.raf} (archive is built during pretrain; its size is logged there)")
 
     check_ga_edge_alignment()
 
@@ -2125,7 +2712,7 @@ if __name__ == "__main__":
         # LakeBed sites' morphology columns are available for the FiLM
         # vector. Falls back to the plain pool descriptor for every other
         # --cond value, byte-identical to before.
-        pool_desc_name = "site_descriptors_pool_v1_arch.csv" if args.cond == "archetype" else "site_descriptors_pool_v1.csv"
+        pool_desc_name = "site_descriptors_pool_v1_arch.csv" if args.cond in ("archetype", "archetype_input") else "site_descriptors_pool_v1.csv"
         desc_df = D.load_site_descriptors(POOL_DIR / pool_desc_name)
         cond_stats = D.fit_cond_stats(desc_df, lakes)
     else:
@@ -2137,7 +2724,7 @@ if __name__ == "__main__":
     # source-site roster as cond_stats. None on every other --cond path
     # (unused there).
     morph_stats = D.fit_archetype_cond_stats(desc_df, lakes if args.pretrain_pool else D.SOURCE_LAKES) \
-        if args.cond == "archetype" else None
+        if args.cond in ("archetype", "archetype_input") else None
 
     set_seed(args.seed)
     t1 = time.time()
