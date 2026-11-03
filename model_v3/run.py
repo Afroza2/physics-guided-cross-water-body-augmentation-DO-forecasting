@@ -59,6 +59,8 @@ GA_ADJACENCY_XLSX = ASSETS_DIR / "GA_adjacency_trueHydroseq_24km_joined.xlsx"
 
 BATCH_SIZE = 1024
 DO_TARGET_MODE = "absolute"  # set from --do-target in main (used by _eval_data_loss persist skip)
+PERSIST_GAIN_MODE = "ls"  # set from --persist-gain in main
+TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in main
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -129,16 +131,72 @@ def fit_target_scaler(y_log, mask):
 # val_frac=0 again degenerates to "use everything for train", identical
 # to pre-early-stopping behavior.
 # ---------------------------------------------------------------------
-def chronological_split(n, val_frac=0.15, test_frac=0.1):
+def chronological_split(n, val_frac=0.15, test_frac=0.1, n_train_full=None):
     """Returns (train_idx, val_idx, test_idx), chronological, val carved
-    from the tail of the train portion only. Never touches test_idx."""
-    n_train_full = int(round(n * (1 - test_frac)))
+    from the tail of the train portion only. Never touches test_idx.
+    n_train_full (optional) overrides the test_frac cut."""
+    if n_train_full is None:
+        n_train_full = int(round(n * (1 - test_frac)))
     test_idx = np.arange(n_train_full, n)
     n_val = int(round(n_train_full * val_frac)) if val_frac > 0 else 0
     n_val = min(n_val, max(n_train_full - 1, 0))
     train_idx = np.arange(0, n_train_full - n_val)
     val_idx = np.arange(n_train_full - n_val, n_train_full)
     return train_idx, val_idx, test_idx
+
+
+def apply_test_period(w, horizons, test_days):
+    """--test-days: test = windows anchored after (last anchor - test_days). Pre-test
+    windows whose target day falls after that cutoff get their target masked (m=0) in
+    place, so no test-period value is trained on. Returns (n_train_full, n_embargoed)."""
+    wd = pd.DatetimeIndex(w["dates"])
+    cutoff = (wd.max() - pd.Timedelta(days=test_days)).to_datetime64()
+    n_cut = int(np.searchsorted(wd.values, cutoff, side="right"))
+    return n_cut, embargo_targets(w, horizons, n_cut, cutoff)
+
+
+def embargo_targets(w, horizons, n_cut, cutoff):
+    """Mask (m=0, in place) targets of windows [0, n_cut) whose target day is after cutoff.
+    Returns the number of window-horizons masked."""
+    wd = pd.DatetimeIndex(w["dates"])
+    tgt = wd.values[:n_cut, None] + np.array(horizons, dtype="timedelta64[D]")[None, :]
+    keep_t = (tgt <= np.datetime64(cutoff)).astype(np.float32)[:, None, :]
+    for mk in ("m_do", "m_chla"):
+        if w.get(mk) is not None:
+            w[mk][:n_cut] = w[mk][:n_cut] * keep_t
+    return int((1 - keep_t).sum())
+
+
+def ratio_split_points(n, ratio):
+    """--split-ratio tr,va,te (percent, chronological over windows) -> (n_train, n_trainval)."""
+    tr, va, te = ratio
+    n_te = int(round(n * te / 100.0))
+    n_va = int(round(n * va / 100.0))
+    return n - n_te - n_va, n - n_te
+
+
+def save_test_predictions(args, name, w, test_idx, y_true_te, y_hat, m_te):
+    """--save-preds: one row per scored DO test cell (window x station x horizon) ->
+    results/<run dir>/preds/<out-name stem>_<target>.csv."""
+    do_i = D.DYN_COLS.index("do")
+    dates = pd.DatetimeIndex(w["dates"])[test_idx]
+    today_m = w["M"][test_idx][:, :, -1, do_i] > 0
+    today_v = np.where(today_m, np.nan_to_num(w["X"][test_idx][:, :, -1, do_i]), np.nan)
+    # days since the last real DO at or before the forecast day (0 = measured today)
+    gap = np.where(today_m, 0.0, w["dt"][test_idx][:, :, -1, do_i])
+    rows = []
+    for hi, H in enumerate(args.horizons_list):
+        b, s = np.nonzero(m_te[:, :, hi] > 0)
+        rows.append(pd.DataFrame({
+            "target": name, "seed": args.seed, "forecast_day": dates[b].date, "station": np.asarray(w["stations"])[s],
+            "H": H, "do_obs": y_true_te[b, s, hi], "do_pred": y_hat[b, s, hi],
+            "do_today": today_v[b, s], "days_since_real_do": gap[b, s]}))
+    out = REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun") / "preds"
+    out.mkdir(parents=True, exist_ok=True)
+    stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
+    f = out / f"{stem}_{name}.csv"
+    pd.concat(rows, ignore_index=True).to_csv(f, index=False)
+    print(f"  [finetune] {name}: saved {sum(len(r) for r in rows)} test predictions -> {f}")
 
 
 def pool_val_split(n, val_frac, seed):
@@ -634,7 +692,11 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
     horizons = D.HORIZONS if horizons is None else horizons  # B2 round-2 fix 4: caller-supplied horizons
     horizons_t = torch.tensor([float(h) for h in horizons]).view(1, 1, -1)
 
-    if getattr(model, "persist_gain", None) is not None:
+    if getattr(model, "persist_gain", None) is not None and PERSIST_GAIN_MODE == "fixed1":
+        model.persist_gain.data.fill_(1.0)
+        model.persist_gain.requires_grad_(False)
+        print(f"    {log_prefix}[phase {phase}] persist_gain fixed at 1 (pure change-from-anchor)")
+    elif getattr(model, "persist_gain", None) is not None:
         # Data-derived gain init: per-horizon least-squares slope of the scaled
         # target on the scaled last real DO, over THIS phase's training windows
         # only (cells where both are real). ~1 when today predicts day H, ~0
@@ -1945,6 +2007,16 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         if loader is None:
             print(f"  [finetune] {name}: no loader, skipped"); continue
         df, station_col, kind = loader(dd)
+        t_start = TARGET_START.get(name)
+        if t_start is not None:
+            df = df[df["datetime"] >= pd.Timestamp(t_start, tz=df["datetime"].dt.tz)].reset_index(drop=True)
+            print(f"  [finetune] {name}: --target-start {t_start}, {len(df)} rows kept")
+        test_days = getattr(args, "test_days", 0)
+        clim_frac = 0.9
+        if test_days > 0:
+            d0, d1 = df["datetime"].min(), df["datetime"].max()
+            span = (d1 - d0).days
+            clim_frac = max(0.05, (span - test_days - max(args.horizons_list)) / span) if span > 0 else 0.9
 
         # D8 partition arm (v2's bucket-matching rule): pick the target's
         # bucket via D.get_bucket on its already-column-mapped df (loaders
@@ -1993,7 +2065,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                 print(f"  [finetune] {name}: [impute retrieval] no windows filled "
                       f"(no fillable gaps or no scoring candidates)")
         else:
-            panel = D.build_station_panel_v3(df, station_col, train_frac=0.9, impute=args.impute)
+            panel = D.build_station_panel_v3(df, station_col, train_frac=clim_frac, impute=args.impute)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
         # phys_params (Kn/Kp/Tref/a) computed here, BEFORE make_windows_v3
@@ -2013,6 +2085,20 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             window_notes.append(note)
             print(f"  [finetune] {name}: window_mode=obs {note}")
         n = w["X"].shape[0]
+        ratio = getattr(args, "split_ratio_list", None)
+        if ratio is not None:
+            # Climatology must stop where training+validation stops: refit it at that date.
+            n_tr_r, n_cut_r = ratio_split_points(n, ratio)
+            naive = lambda t: pd.Timestamp(t).tz_localize(None) if pd.Timestamp(t).tz else pd.Timestamp(t)
+            last_pre_test = naive(pd.DatetimeIndex(w["dates"])[n_cut_r - 1])
+            d0, d1 = naive(df["datetime"].min()), naive(df["datetime"].max())
+            clim_frac = max(0.05, (last_pre_test - d0).days / max((d1 - d0).days, 1))
+            panel = D.build_station_panel_v3(df, station_col, train_frac=clim_frac, impute=args.impute)
+            if args.missing == "ffill":
+                panel = D.panel_to_ffill_compat(panel)
+            w = D.make_windows_v3(panel, D.LOOKBACK, args.horizons_list, window_mode=args.window,
+                                  target_mode=getattr(args, 'target_mode', 'point'), phys_params=phys_params)
+            assert w["X"].shape[0] == n, "window count changed after climatology refit"
         stations = w["stations"]
         print(f"  [finetune] {name}: S={len(stations)} stations, {n} windows")
 
@@ -2030,8 +2116,26 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # val_frac=0 so train_idx covers the full pre-test range exactly
         # as it did before this feature existed.
         eff_val_frac = args.val_frac if args.early_stop else 0.0
-        train_idx, val_idx, test_idx = chronological_split(n, val_frac=eff_val_frac, test_frac=0.1)
-        n_train = int(round(n * 0.9))  # kept for the scaler-fit range below (unchanged: train+val, not test)
+        n_cut = None
+        if ratio is not None:
+            wd = pd.DatetimeIndex(w["dates"])
+            n_tr_r, n_cut = ratio_split_points(n, ratio)
+            n_emb_te = embargo_targets(w, args.horizons_list, n_cut, wd.values[n_cut - 1])
+            n_emb_va = embargo_targets(w, args.horizons_list, n_tr_r, wd.values[n_tr_r - 1])
+            eff_val_frac = (n_cut - n_tr_r) / n_cut if args.early_stop else 0.0
+            print(f"  [finetune] {name}: --split-ratio {'/'.join(str(x) for x in ratio)}: "
+                  f"train {wd[0].date()}..{wd[n_tr_r - 1].date()} ({n_tr_r}), "
+                  f"val ..{wd[n_cut - 1].date()} ({n_cut - n_tr_r}), test ..{wd[-1].date()} ({n - n_cut}); "
+                  f"embargoed {n_emb_te} (test) + {n_emb_va} (val) window-horizons, clim_frac={clim_frac:.3f}")
+        elif test_days > 0:
+            wd = pd.DatetimeIndex(w["dates"])
+            n_cut, n_emb = apply_test_period(w, args.horizons_list, test_days)
+            print(f"  [finetune] {name}: --test-days {test_days}: test {wd[n_cut].date() if n_cut < n else 'none'}"
+                  f"..{wd.max().date()} ({n - n_cut} windows), embargoed "
+                  f"{n_emb} pre-test window-horizons, clim_frac={clim_frac:.3f}")
+        train_idx, val_idx, test_idx = chronological_split(n, val_frac=eff_val_frac, test_frac=0.1,
+                                                           n_train_full=n_cut)
+        n_train = int(round(n * 0.9)) if n_cut is None else n_cut  # scaler-fit range: train+val, not test
         if len(test_idx) < 5:
             print(f"  [finetune] {name}: test split too small ({len(test_idx)}), skipped"); continue
         if len(train_idx) < 5:
@@ -2387,6 +2491,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             ("DO", w["y_do"], do_hat_raw, w["m_do"]),
         ] + ([("CHLA", w["y_chla"], chla_hat_raw, w["m_chla"])] if chla_hat is not None else []):
             y_true_te = y_true_all[test_idx]; m_te = m_all[test_idx]
+            if var == "DO" and getattr(args, "save_preds", False):
+                save_test_predictions(args, name, w, test_idx, y_true_te, y_hat, m_te)
             clim_ref_te = clim_ref_all[test_idx] if (var == "CHLA" and clim_ref_all is not None) else None
             for hi, H in enumerate(args.horizons_list):
                 valid = m_te[:, :, hi] > 0
@@ -2420,7 +2526,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                     # Persistence baseline (diagnostic only): forecast = last REAL
                     # DO in the lookback, scored on the same test cells where that
                     # last value is real.
-                    lo = w["do_last_obs"][test_idx]; lm = w["do_last_mask"][test_idx] > 0
+                    lo = w.get("do_today_obs", w["do_last_obs"])[test_idx]
+                    lm = w.get("do_today_mask", w["do_last_mask"])[test_idx] > 0
                     pv = valid & lm
                     if pv.sum() >= 2:
                         yt_p = y_true_te[:, :, hi][pv]; yp_p = lo[pv]; ym_p = y_hat[:, :, hi][pv]
@@ -2630,6 +2737,25 @@ def parse_args():
     # per_split (test-fit scaler) and window_mean (H-day mean target) reproduce the
     # rejected manuscript only; refuse them unless explicitly requested.
     ap.add_argument("--allow-rejected-modes", dest="allow_rejected_modes", action="store_true", default=False)
+    ap.add_argument("--anchor-max-age", dest="anchor_max_age", type=int, default=0,
+                    help="persist-skip anchor = most recent real DO within the last K days of the "
+                         "window (0 = window's last day only). Persistence baseline stays 'today'.")
+    ap.add_argument("--persist-gain", dest="persist_gain_mode", choices=["ls", "fixed1"], default="ls",
+                    help="ls = learnable gain, least-squares init; fixed1 = frozen at 1 (model "
+                         "predicts change from the anchor only)")
+    ap.add_argument("--blank-channels", dest="blank_channels", default="",
+                    help="comma list of input channels forced to missing for every site, "
+                         "e.g. phyco,chla_rfu,fdom (Mendota 2019 sensor-scale break)")
+    ap.add_argument("--test-days", dest="test_days", type=int, default=0,
+                    help="fine-tune test = windows anchored in the last N calendar days (365 = one full "
+                         "year); pre-test targets inside the test period are embargoed. 0 = last 10%%.")
+    ap.add_argument("--save-preds", dest="save_preds", action="store_true", default=False,
+                    help="write every scored DO test prediction to results/.../preds/<out-name>_<target>.csv")
+    ap.add_argument("--split-ratio", dest="split_ratio", default="",
+                    help="chronological train/val/test percent over windows, e.g. 80,15,5. Embargoes "
+                         "targets crossing both boundaries. Overrides --test-days and --val-frac.")
+    ap.add_argument("--target-start", dest="target_start", default="",
+                    help="per-target first date, e.g. Mendota=2016-01-01,Ohio=2020-01-01")
     return ap.parse_args()
 
 
@@ -2638,6 +2764,34 @@ if __name__ == "__main__":
     args.horizons_list = [int(h) for h in args.horizons.split(",")]
     D.HORIZONS = args.horizons_list
     D.N_HORIZONS = len(args.horizons_list)
+    D.ANCHOR_MAX_AGE = args.anchor_max_age
+    PERSIST_GAIN_MODE = args.persist_gain_mode
+    for _kv in filter(None, (s.strip() for s in args.target_start.split(","))):
+        _k, _, _v = _kv.partition("=")
+        try:
+            pd.Timestamp(_v)
+        except Exception:
+            raise SystemExit(f"--target-start: bad entry {_kv!r}, expected Name=YYYY-MM-DD")
+        TARGET_START[_k.strip()] = _v.strip()
+    if args.test_days < 0:
+        raise SystemExit("--test-days must be >= 0")
+    args.split_ratio_list = None
+    if args.split_ratio:
+        try:
+            _r = [float(x) for x in args.split_ratio.split(",")]
+        except ValueError:
+            raise SystemExit(f"--split-ratio: expected three numbers like 80,15,5, got {args.split_ratio!r}")
+        if len(_r) != 3 or min(_r) <= 0 or abs(sum(_r) - 100) > 1e-6:
+            raise SystemExit("--split-ratio: three positive percents summing to 100, e.g. 80,15,5")
+        if args.test_days:
+            raise SystemExit("--split-ratio and --test-days are alternatives; pass one")
+        args.split_ratio_list = _r
+    D.BLANK_CHANNELS = tuple(c.strip() for c in args.blank_channels.split(",") if c.strip())
+    _bad = [c for c in D.BLANK_CHANNELS if c not in D.DYN_COLS]
+    if _bad:
+        raise SystemExit(f"--blank-channels: unknown channel(s) {_bad}; valid: {D.DYN_COLS}")
+    if args.anchor_max_age < 0 or args.anchor_max_age >= D.LOOKBACK:
+        raise SystemExit(f"--anchor-max-age must be in [0, {D.LOOKBACK - 1}]")
     # Recompute PRETRAIN_HORIZONS after override so pretrain uses the same horizons
     # PRETRAIN_HORIZONS recomputed inline at phorizons assignment
     # B2 round-3: rebind the training-scale globals from the CLI so batch size

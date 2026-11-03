@@ -45,6 +45,26 @@ from sklearn.feature_selection import mutual_info_regression
 # ---------------------------------------------------------------------
 LOOKBACK = 14
 HORIZONS = [7, 14]
+# --anchor-max-age K (run.py): persist-skip anchor = most recent REAL DO within the
+# last K+1 days of the window (0 = window's last day only, the original behaviour).
+ANCHOR_MAX_AGE = 0
+# --blank-channels (run.py): these DYN_COLS are forced to all-missing for every site.
+BLANK_CHANNELS = ()
+
+
+def last_real_anchor(Xw, Mw, do_i, max_age):
+    """Most recent real DO in the last max_age+1 window steps.
+    Xw/Mw [B,S,L,C] -> (obs [B,S] float32, NaN->0; mask [B,S] float32; age [B,S] int, -1 = none)."""
+    L = Xw.shape[2]
+    k = min(max(int(max_age), 0) + 1, L)
+    m = Mw[:, :, L - k:, do_i] > 0                       # [B,S,k], last step at index k-1
+    rev = m[:, :, ::-1]
+    has = rev.any(axis=-1)
+    age = np.where(has, rev.argmax(axis=-1), -1)
+    pos = (L - 1) - np.clip(age, 0, None)
+    obs = np.take_along_axis(Xw[:, :, :, do_i], pos[..., None], axis=-1)[..., 0]
+    obs = np.where(has, np.nan_to_num(obs, nan=0.0), 0.0).astype(np.float32)
+    return obs, has.astype(np.float32), age
 
 # --do-target vs_saturation/vs_saturation_seasonal (numpy, D9 data-side):
 # Benson-Krause (1984) DOsat -- a numpy twin of losses.do_sat_torch, kept
@@ -380,7 +400,7 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
     stations = sorted(df[station_col].unique())
 
     for c in dyn_cols:
-        if c not in df.columns:
+        if c not in df.columns or c in BLANK_CHANNELS:
             df[c] = np.nan
         df[c] = pd.to_numeric(df[c], errors="coerce")
 
@@ -1248,9 +1268,9 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
     Cosw = np.transpose(Cs_full, (1, 0, 2))[keep]
 
     do_i = dyn_cols.index("do")
-    do_last_obs = Xw[:, :, -1, do_i]
-    do_last_obs = np.nan_to_num(do_last_obs, nan=0.0).astype(np.float32)
-    do_last_mask = Mw[:, :, -1, do_i].astype(np.float32)
+    do_today_obs = np.nan_to_num(Xw[:, :, -1, do_i], nan=0.0).astype(np.float32)
+    do_today_mask = Mw[:, :, -1, do_i].astype(np.float32)
+    do_last_obs, do_last_mask, do_anchor_age = last_real_anchor(Xw, Mw, do_i, ANCHOR_MAX_AGE)
 
     B = len(keep); H = len(horizons)
     chla_i = dyn_cols.index("chla_ugl") if "chla_ugl" in dyn_cols else None
@@ -1386,6 +1406,7 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
 
     return {"X": Xw, "M": Mw, "dt": Dw, "clim": Clw, "day_sin": Sinw, "day_cos": Cosw,
             "station_mask": station_mask, "do_last_obs": do_last_obs, "do_last_mask": do_last_mask,
+            "do_today_obs": do_today_obs, "do_today_mask": do_today_mask, "do_anchor_age": do_anchor_age,
             "y_do": y_do, "m_do": m_do, "y_chla": y_chla, "m_chla": m_chla,
             "phys_T": phys_T, "phys_TN": phys_TN, "phys_TP": phys_TP, "phys_S": phys_S,
             "m_T": m_T, "m_TN": m_TN, "m_TP": m_TP,
