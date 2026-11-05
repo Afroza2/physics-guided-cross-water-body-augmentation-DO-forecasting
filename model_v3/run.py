@@ -215,6 +215,62 @@ def pool_val_split(n, val_frac, seed):
     return train_idx, val_idx
 
 
+def hide_days(M, dt, positions, chans):
+    """--gap-stress: mark window days as missing and redo days-since-last-reading.
+    M, dt [B,S,L,C]. dt[l] counts from the last real day before l (see D._compute_delta_t),
+    so the first real day after a hidden block carries the full gap length."""
+    M2 = M.clone(); dt2 = dt.clone()
+    M2[:, :, positions[:, None], chans[None, :]] = 0
+    for l in range(1, M.shape[2]):
+        dt2[:, :, l, :] = torch.where(M2[:, :, l - 1, :] > 0, torch.ones_like(dt2[:, :, l, :]), dt2[:, :, l - 1, :] + 1)
+    return M2, dt2
+
+
+def run_gap_stress(args, name, w, test_idx, tensors, predict, clean_pred):
+    """--gap-stress: re-score the trained model with real test-window readings hidden.
+    trailing K = last K window days (today included); interior K = K days ending
+    yesterday (today kept). scope do = DO only; all = every channel (sensor outage).
+    Scored on the normal test cells. Writes <run dir>/gapstress/<stem>_<target>.csv.gz."""
+    L = tensors[0].shape[2]; C = tensors[0].shape[3]
+    do_i = D.DYN_COLS.index("do")
+    Xraw = w["X"][test_idx]
+    M0 = tensors[1]; dt0 = tensors[2]
+
+    def score(M2, dt2):
+        last, last_m, _ = D.last_real_anchor(Xraw, M2.numpy(), do_i, D.ANCHOR_MAX_AGE)
+        return predict(M2, dt2, torch.from_numpy(last), torch.from_numpy(last_m))
+
+    none = torch.zeros(0, dtype=torch.long)
+    M_chk, dt_chk = hide_days(M0, dt0, none, torch.arange(C))
+    if not torch.equal(M_chk, M0):
+        raise SystemExit("gap-stress: empty hide changed the mask")
+    diff = float(np.abs(predict(M0, dt0, tensors[18], tensors[19]) - clean_pred).max())
+    if diff > 1e-4:
+        raise SystemExit(f"gap-stress: clean re-run differs from test forward by {diff}")
+    conds = [("clean", "none", 0, none)]
+    conds += [("trailing", sc, k, torch.arange(L - k, L)) for sc in ("do", "all") for k in (3, 7, L)]
+    conds += [("interior", sc, k, torch.arange(L - 1 - k, L - 1)) for sc in ("do", "all") for k in (3, 7, L - 1)]
+    dates = pd.DatetimeIndex(w["dates"])[test_idx]
+    y = w["y_do"][test_idx]; m = w["m_do"][test_idx]
+    frames = []
+    for place, scope, k, pos in conds:
+        chans = torch.tensor([do_i]) if scope == "do" else torch.arange(C)
+        pred = score(*hide_days(M0, dt0, pos, chans))
+        for hi, H in enumerate(args.horizons_list):
+            b, st = np.nonzero(m[:, :, hi] > 0)
+            yt = y[b, st, hi]; yp = pred[b, st, hi]
+            r2 = 1 - np.sum((yt - yp) ** 2) / np.sum((yt - yt.mean()) ** 2)
+            print(f"    {name} GAPSTRESS {place} {scope} K={k} H={H}d: R2={r2:.4f} N={len(yt)}")
+            frames.append(pd.DataFrame({
+                "target": name, "seed": args.seed, "place": place, "scope": scope, "K": k, "H": H,
+                "forecast_day": dates[b].date, "station": np.asarray(w["stations"])[st],
+                "do_obs": np.round(yt, 3), "do_pred": np.round(yp, 3)}))
+    out = REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun") / "gapstress"
+    out.mkdir(parents=True, exist_ok=True)
+    stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
+    pd.concat(frames, ignore_index=True).to_csv(out / f"{stem}_{name}.csv.gz", index=False)
+
+
 class _UnitGain:
     """Stand-in model with gain=1 so apply_persist_skip returns z_last itself."""
     def __init__(self, n):
@@ -2473,6 +2529,19 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                 else:
                     chla_hat_raw = (sy_chla.inverse_transform_torch(chla_hat) + test_tensors[-1]).numpy()
 
+        if getattr(args, "gap_stress", False):
+            def _gs_predict(M2, dt2, last, last_m):
+                with torch.no_grad():
+                    h, _, _, _ = model(_dv(test_tensors[0]), _dv(M2), _dv(dt2), _dv(test_tensors[3]),
+                                       _dv(test_tensors[4]), _dv(test_tensors[5]),
+                                       torch.from_numpy(edge_feats).float().to(DEVICE),
+                                       station_mask=_dv(test_tensors[6]), cond_vec=_dv(cond_test),
+                                       node_idx=_dv(test_node_idx), graph_day_sin=_dv(test_gsin),
+                                       graph_day_cos=_dv(test_gcos))
+                    h = apply_persist_skip(model, h, _dv(last), _dv(last_m), _dv(test_tensors[20]), sy_do, args.do_target)
+                    return (sy_do.inverse_transform_torch(h.cpu()) + test_tensors[-2]).numpy()
+            run_gap_stress(args, name, w, test_idx, test_tensors, _gs_predict, do_hat_raw)
+
         # --chla-target ACC (Build 3, additive, CHLA rows only): Pearson
         # correlation between the predicted Chl-a anomaly and the observed
         # Chl-a anomaly, BOTH relative to a FIXED climatology reference --
@@ -2751,6 +2820,8 @@ def parse_args():
                          "year); pre-test targets inside the test period are embargoed. 0 = last 10%%.")
     ap.add_argument("--save-preds", dest="save_preds", action="store_true", default=False,
                     help="write every scored DO test prediction to results/.../preds/<out-name>_<target>.csv")
+    ap.add_argument("--gap-stress", dest="gap_stress", action="store_true", default=False,
+                    help="after testing, re-score with real window readings hidden (needs an anomaly --do-target)")
     ap.add_argument("--split-ratio", dest="split_ratio", default="",
                     help="chronological train/val/test percent over windows, e.g. 80,15,5. Embargoes "
                          "targets crossing both boundaries. Overrides --test-days and --val-frac.")
