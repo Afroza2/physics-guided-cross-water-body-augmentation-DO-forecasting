@@ -61,6 +61,7 @@ BATCH_SIZE = 1024
 DO_TARGET_MODE = "absolute"  # set from --do-target in main (used by _eval_data_loss persist skip)
 PERSIST_GAIN_MODE = "ls"  # set from --persist-gain in main
 TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in main
+TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; None = off (--train-hide)
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -224,6 +225,18 @@ def hide_days(M, dt, positions, chans):
     for l in range(1, M.shape[2]):
         dt2[:, :, l, :] = torch.where(M2[:, :, l - 1, :] > 0, torch.ones_like(dt2[:, :, l, :]), dt2[:, :, l - 1, :] + 1)
     return M2, dt2
+
+
+def random_hide(M, dt, last_mask, lo, hi):
+    """--train-hide: hide a random share of window days (all channels) in each sample.
+    Same dt rule as hide_days. A hidden forecast day also removes the persistence anchor."""
+    B, S, Ln, _ = M.shape
+    frac = torch.empty(B, S, 1, device=M.device).uniform_(lo, hi)
+    keep = (torch.rand(B, S, Ln, device=M.device) >= frac).to(M.dtype)
+    M2 = M * keep.unsqueeze(-1); dt2 = dt.clone()
+    for l in range(1, Ln):
+        dt2[:, :, l, :] = torch.where(M2[:, :, l - 1, :] > 0, torch.ones_like(dt2[:, :, l, :]), dt2[:, :, l - 1, :] + 1)
+    return M2, dt2, last_mask * keep[:, :, -1].to(last_mask.dtype)
 
 
 def run_gap_stress(args, name, w, test_idx, tensors, predict, clean_pred):
@@ -425,12 +438,20 @@ def load_ohio(dd):
     return df, "station_id", "ohio"
 
 
-TARGET_LOADERS = {"Mendota": load_mendota, "Tolo": load_tolo, "GA": load_ga, "Ohio": load_ohio}
+def load_cahaba(dd):
+    f = REPO_ROOT / "data" / "cahaba_v1" / "Cahaba_wq_v3.csv"
+    df = D.parse_datetime(pd.read_csv(f, low_memory=False))
+    df["station_id"] = df["station_id"].astype(str)
+    return df, "station_id", "cahaba"
+
+
+TARGET_LOADERS = {"Mendota": load_mendota, "Tolo": load_tolo, "GA": load_ga, "Ohio": load_ohio, "Cahaba": load_cahaba}
 TARGET_COND_ID = {
     "Mendota": lambda station: "ME",
     "Tolo": lambda station: f"Tolo_{station}",
     "GA": lambda station: f"GA_{station}",
     "Ohio": lambda station: f"OH_{station}",
+    "Cahaba": lambda station: f"CA_{station}",
 }
 
 
@@ -819,6 +840,8 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
             bS = phys_S[bidx].to(DEVICE)
             bmT = m_T[bidx].to(DEVICE); bmTN = m_TN[bidx].to(DEVICE); bmTP = m_TP[bidx].to(DEVICE)
             b_last = do_last_obs[bidx].to(DEVICE); b_last_mask = do_last_mask[bidx].to(DEVICE)
+            if TRAIN_HIDE is not None:
+                bM, bdt, b_last_mask = random_hide(bM, bdt, b_last_mask, *TRAIN_HIDE)
             b_do_sat_baseline = do_sat_baseline[bidx].to(DEVICE)
             b_chla_baseline = chla_baseline_all[bidx].to(DEVICE)
             bcond = cond_t[bidx].to(DEVICE) if cond_t is not None else None
@@ -2820,6 +2843,10 @@ def parse_args():
                          "year); pre-test targets inside the test period are embargoed. 0 = last 10%%.")
     ap.add_argument("--save-preds", dest="save_preds", action="store_true", default=False,
                     help="write every scored DO test prediction to results/.../preds/<out-name>_<target>.csv")
+    ap.add_argument("--extra-targets", dest="extra_targets", default="",
+                    help="comma list added after the usual targets, e.g. Cahaba")
+    ap.add_argument("--train-hide", dest="train_hide", default="",
+                    help="lo,hi: hide this share of window days in each training sample, both phases (E4). Empty = off")
     ap.add_argument("--gap-stress", dest="gap_stress", action="store_true", default=False,
                     help="after testing, re-score with real window readings hidden (needs an anomaly --do-target)")
     ap.add_argument("--split-ratio", dest="split_ratio", default="",
@@ -2870,6 +2897,8 @@ if __name__ == "__main__":
     # knob. Defaults reproduce the round-2 behaviour exactly.
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
+    if args.train_hide:
+        globals()["TRAIN_HIDE"] = tuple(float(v) for v in args.train_hide.split(","))
     DO_TARGET_MODE = args.do_target
     if (args.scale_mode == "per_split" or args.target_mode == "window_mean") and not args.allow_rejected_modes:
         raise SystemExit("--scale-mode per_split / --target-mode window_mean are the rejected manuscript's "
@@ -2894,6 +2923,7 @@ if __name__ == "__main__":
         lakes = D.SOURCE_LAKES
         targets = ["Mendota", "Tolo", "GA", "Ohio"]
         out_dir = REPO_ROOT / "results" / "v3_rerun"
+    targets += [t for t in args.extra_targets.split(",") if t]
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
