@@ -962,6 +962,8 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                     lam_fd = L.adaptive_lambda_update(lam_fd, grad_data_max, grad_fd_mean)
                     lam_sat = L.adaptive_lambda_update(lam_sat, grad_data_max, grad_sat_mean)
                 lam_fd_use, lam_sat_use = lam_fd, lam_sat
+                if lambda_mode == "sat_only":  # FD (DO budget) term off, saturation term adaptive
+                    lam_fd_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
@@ -1229,6 +1231,8 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
                     lam_fd = L.adaptive_lambda_update(lam_fd, grad_data_max, grad_fd_mean)
                     lam_sat = L.adaptive_lambda_update(lam_sat, grad_data_max, grad_sat_mean)
                 lam_fd_use, lam_sat_use = lam_fd, lam_sat
+                if lambda_mode == "sat_only":  # FD (DO budget) term off, saturation term adaptive
+                    lam_fd_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
@@ -2673,7 +2677,7 @@ def parse_args():
     # every lookback day instead of driving FiLM. Third arm of: global (no site info)
     # vs archetype_input (type as plain input) vs archetype (FiLM).
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
-    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "balanced", "off"], default="adaptive")
+    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "balanced", "sat_only", "off"], default="adaptive")
     # Transfer indispensability arm: discard phase-1 weights, train each
     # target from random init on its own data alone.
     ap.add_argument("--no-transfer", action="store_true")
