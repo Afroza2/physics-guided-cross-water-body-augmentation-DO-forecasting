@@ -32,6 +32,7 @@ BASE = ('--pretrain-pool --cond archetype --balance smote --do-target vs_saturat
         '--persist-gain ls --save-preds')
 ARMS = {
     'A_control': '--spatial off --lambda adaptive',
+    'A_control_gs': '--spatial off --lambda adaptive --gap-stress',   # control + gap stress, for E4
     'E2_physics_off': '--spatial off --lambda off',
     'E4_train_hide': '--spatial off --lambda adaptive --train-hide 0.2,0.6 --gap-stress',
     'E7_spatial_gated': '--spatial gated --lambda adaptive',
