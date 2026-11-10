@@ -49,9 +49,13 @@ ARMS = {
     'T20_no_transfer': '--spatial off --lambda adaptive --target-keep 0.2 --no-transfer',
     'T05': '--spatial off --lambda adaptive --target-keep 0.05',
     'T05_no_transfer': '--spatial off --lambda adaptive --target-keep 0.05 --no-transfer',
+    # Mendota fine-tune stops at epoch 1 with --lambda adaptive (lambda pinned at 1.0); balanced = mean/mean grad ratio
+    'B_balanced': '--spatial off --lambda balanced',
+    'B_balanced_no_transfer': '--spatial off --lambda balanced --no-transfer',
 }
 # reference arm each arm is compared with; default A_control
-REF = {'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
+REF = {'B_balanced_no_transfer': 'B_balanced', 'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
+BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10 = ['A_control_gs', 'P1_absolute_target', 'P2_no_physics', 'T60', 'T60_no_transfer',
                     'T20', 'T20_no_transfer', 'T05', 'T05_no_transfer']
 
@@ -131,7 +135,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10'], help='run a named batch of arms instead of --arms')
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b'], help='run a named batch of arms instead of --arms')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
     ap.add_argument('--summary-only', action='store_true')
     args = ap.parse_args()
@@ -141,7 +145,7 @@ def main():
         assert torch.cuda.is_available(), 'No CUDA. Install a CUDA build of torch (cu128 or newer for RTX 50xx).'
         gpu = torch.cuda.get_device_name(0)
         print('GPU:', gpu)
-        arms = BATCH_2026_11_10 if args.batch else args.arms
+        arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

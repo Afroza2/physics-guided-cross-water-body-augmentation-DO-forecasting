@@ -952,6 +952,9 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                     grads_fd = torch.autograd.grad(l_fd_norm, shared_params, retain_graph=True, allow_unused=True)
                     grads_sat = torch.autograd.grad(l_sat_norm, shared_params, retain_graph=True, allow_unused=True)
                     grad_data_max = max((g.abs().max().item() for g in grads_data if g is not None), default=0.0)
+                    if lambda_mode == "balanced":  # mean/mean: match gradient magnitudes, so lambda can fall below 1
+                        grad_data_max = float(np.mean([g.abs().mean().item() for g in grads_data if g is not None])) \
+                            if any(g is not None for g in grads_data) else 0.0
                     grad_fd_mean = float(np.mean([g.abs().mean().item() for g in grads_fd if g is not None])) \
                         if any(g is not None for g in grads_fd) else 0.0
                     grad_sat_mean = float(np.mean([g.abs().mean().item() for g in grads_sat if g is not None])) \
@@ -1216,6 +1219,9 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
                     grads_fd = torch.autograd.grad(l_fd_norm, shared_params, retain_graph=True, allow_unused=True)
                     grads_sat = torch.autograd.grad(l_sat_norm, shared_params, retain_graph=True, allow_unused=True)
                     grad_data_max = max((g_.abs().max().item() for g_ in grads_data if g_ is not None), default=0.0)
+                    if lambda_mode == "balanced":  # mean/mean: match gradient magnitudes, so lambda can fall below 1
+                        grad_data_max = float(np.mean([g_.abs().mean().item() for g_ in grads_data if g_ is not None])) \
+                            if any(g_ is not None for g_ in grads_data) else 0.0
                     grad_fd_mean = float(np.mean([g_.abs().mean().item() for g_ in grads_fd if g_ is not None])) \
                         if any(g_ is not None for g_ in grads_fd) else 0.0
                     grad_sat_mean = float(np.mean([g_.abs().mean().item() for g_ in grads_sat if g_ is not None])) \
@@ -2667,7 +2673,7 @@ def parse_args():
     # every lookback day instead of driving FiLM. Third arm of: global (no site info)
     # vs archetype_input (type as plain input) vs archetype (FiLM).
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
-    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "off"], default="adaptive")
+    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "balanced", "off"], default="adaptive")
     # Transfer indispensability arm: discard phase-1 weights, train each
     # target from random init on its own data alone.
     ap.add_argument("--no-transfer", action="store_true")
