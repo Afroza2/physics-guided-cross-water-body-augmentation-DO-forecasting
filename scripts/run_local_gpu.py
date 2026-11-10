@@ -39,7 +39,21 @@ ARMS = {
     'Cahaba_A': '--spatial off --lambda adaptive --extra-targets Cahaba',
     'E6_h1to14': '--spatial off --lambda adaptive --horizons 1,2,3,4,5,6,7,8,9,10,11,12,13,14',
     'E1_no_transfer': '--spatial off --lambda adaptive --no-transfer',
+    # physics: does the saturation-based target help? (E2 only removed the physics loss terms)
+    'P1_absolute_target': '--spatial off --lambda adaptive --do-target absolute',
+    'P2_no_physics': '--spatial off --lambda off --do-target absolute',
+    # thinning (Jia et al. 2019 design): keep a share of target DO before the test period, with / without pretraining
+    'T60': '--spatial off --lambda adaptive --target-keep 0.6',
+    'T60_no_transfer': '--spatial off --lambda adaptive --target-keep 0.6 --no-transfer',
+    'T20': '--spatial off --lambda adaptive --target-keep 0.2',
+    'T20_no_transfer': '--spatial off --lambda adaptive --target-keep 0.2 --no-transfer',
+    'T05': '--spatial off --lambda adaptive --target-keep 0.05',
+    'T05_no_transfer': '--spatial off --lambda adaptive --target-keep 0.05 --no-transfer',
 }
+# reference arm each arm is compared with; default A_control
+REF = {'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
+BATCH_2026_11_10 = ['A_control_gs', 'P1_absolute_target', 'P2_no_physics', 'T60', 'T60_no_transfer',
+                    'T20', 'T20_no_transfer', 'T05', 'T05_no_transfer']
 
 
 def run_one(arm, seed, gpu):
@@ -92,8 +106,9 @@ def summarize():
         print('WARNING: more than one GPU type. Do not compare arms across GPU types.')
     # decision rule: mean gap > larger seed sd, on seeds finished by both arms
     out = []
-    ctrl = df[df.arm == 'A_control']
     for arm in sorted(set(df.arm) - {'A_control'}):
+        ref = REF.get(arm, 'A_control')
+        ctrl = df[df.arm == ref]
         cur = df[df.arm == arm]
         both = set(cur.seed) & set(ctrl.seed)
         if len(both) < 2:
@@ -104,9 +119,9 @@ def summarize():
                 continue
             gap = a.R2.mean() - b.R2.mean()
             sd = max(a.R2.std(), b.R2.std())
-            out.append(dict(arm=arm, target=t, H=h, seeds=len(both), R2_A=round(a.R2.mean(), 3),
-                            R2_arm=round(b.R2.mean(), 3), A_minus_arm=round(gap, 3), max_sd=round(sd, 3),
-                            verdict='tie' if abs(gap) <= sd else 'A better' if gap > 0 else 'arm better'))
+            out.append(dict(arm=arm, ref=ref, target=t, H=h, seeds=len(both), R2_ref=round(a.R2.mean(), 3),
+                            R2_arm=round(b.R2.mean(), 3), ref_minus_arm=round(gap, 3), max_sd=round(sd, 3),
+                            verdict='tie' if abs(gap) <= sd else 'ref better' if gap > 0 else 'arm better'))
     if out:
         res = pd.DataFrame(out)
         res.to_csv(OUT / 'ablation_decisions.csv', index=False)
@@ -116,6 +131,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
+    ap.add_argument('--batch', choices=['2026-11-10'], help='run a named batch of arms instead of --arms')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
     ap.add_argument('--summary-only', action='store_true')
     args = ap.parse_args()
@@ -125,7 +141,7 @@ def main():
         assert torch.cuda.is_available(), 'No CUDA. Install a CUDA build of torch (cu128 or newer for RTX 50xx).'
         gpu = torch.cuda.get_device_name(0)
         print('GPU:', gpu)
-        arms = args.arms
+        arms = BATCH_2026_11_10 if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

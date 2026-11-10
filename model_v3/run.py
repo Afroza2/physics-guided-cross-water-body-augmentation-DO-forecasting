@@ -62,6 +62,7 @@ DO_TARGET_MODE = "absolute"  # set from --do-target in main (used by _eval_data_
 PERSIST_GAIN_MODE = "ls"  # set from --persist-gain in main
 TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in main
 TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; None = off (--train-hide)
+TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -2091,6 +2092,18 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             df = df[df["datetime"] >= pd.Timestamp(t_start, tz=df["datetime"].dt.tz)].reset_index(drop=True)
             print(f"  [finetune] {name}: --target-start {t_start}, {len(df)} rows kept")
         test_days = getattr(args, "test_days", 0)
+        if TARGET_KEEP is not None:
+            # --target-keep: hide a random share of the target's DO readings, only on days before
+            # the test period and its lookback, so test inputs and labels are untouched. Draw depends on seed.
+            if test_days <= 0:
+                raise SystemExit("--target-keep needs --test-days")
+            cut = df["datetime"].max() - pd.Timedelta(days=test_days + D.LOOKBACK + max(args.horizons_list))
+            idx = df.index[(df["datetime"] < cut) & df["do"].notna()]
+            n_drop = int(round(len(idx) * (1 - TARGET_KEEP)))
+            drop = np.random.default_rng(args.seed + 7919).choice(idx, size=n_drop, replace=False)
+            df = df.copy()
+            df.loc[drop, "do"] = np.nan
+            print(f"  [finetune] {name}: --target-keep {TARGET_KEEP}: hid {n_drop} of {len(idx)} DO readings before {cut.date()}")
         clim_frac = 0.9
         if test_days > 0:
             d0, d1 = df["datetime"].min(), df["datetime"].max()
@@ -2847,6 +2860,8 @@ def parse_args():
                     help="comma list added after the usual targets, e.g. Cahaba")
     ap.add_argument("--train-hide", dest="train_hide", default="",
                     help="lo,hi: hide this share of window days in each training sample, both phases (E4). Empty = off")
+    ap.add_argument("--target-keep", dest="target_keep", type=float, default=None,
+                    help="share (0-1] of target DO readings kept before the test period (thinning test). Default all")
     ap.add_argument("--gap-stress", dest="gap_stress", action="store_true", default=False,
                     help="after testing, re-score with real window readings hidden (needs an anomaly --do-target)")
     ap.add_argument("--split-ratio", dest="split_ratio", default="",
@@ -2897,6 +2912,10 @@ if __name__ == "__main__":
     # knob. Defaults reproduce the round-2 behaviour exactly.
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
+    if args.target_keep is not None:
+        if not 0 < args.target_keep <= 1:
+            raise SystemExit("--target-keep must be in (0, 1]")
+        globals()["TARGET_KEEP"] = args.target_keep
     if args.train_hide:
         globals()["TRAIN_HIDE"] = tuple(float(v) for v in args.train_hide.split(","))
     DO_TARGET_MODE = args.do_target
