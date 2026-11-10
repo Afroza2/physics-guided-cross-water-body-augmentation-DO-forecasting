@@ -52,12 +52,15 @@ ARMS = {
     # Mendota fine-tune stops at epoch 1 with --lambda adaptive (lambda pinned at 1.0); balanced = mean/mean grad ratio
     'B_balanced': '--spatial off --lambda balanced',
     'B_balanced_no_transfer': '--spatial off --lambda balanced --no-transfer',
-    'S_sat_only': '--spatial off --lambda sat_only',   # FD term off: is it what stops Mendota at epoch 1?
+    'S_sat_only': '--spatial off --lambda sat_only',   # FD term off
+    # Mendota is above DOsat on 52% of days; the penalty bound at 1.0 fights real supersaturation
+    'C_satcap': '--spatial off --lambda adaptive --sat-cap 0.99',
+    'S_fd_only': '--spatial off --lambda fd_only',     # saturation term off, FD on
 }
 # reference arm each arm is compared with; default A_control
 REF = {'B_balanced_no_transfer': 'B_balanced', 'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
-BATCH_2026_11_10C = ['S_sat_only']
+BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10 = ['A_control_gs', 'P1_absolute_target', 'P2_no_physics', 'T60', 'T60_no_transfer',
                     'T20', 'T20_no_transfer', 'T05', 'T05_no_transfer']
 

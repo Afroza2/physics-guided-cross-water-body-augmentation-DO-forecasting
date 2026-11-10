@@ -62,6 +62,8 @@ DO_TARGET_MODE = "absolute"  # set from --do-target in main (used by _eval_data_
 PERSIST_GAIN_MODE = "ls"  # set from --persist-gain in main
 TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in main
 TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; None = off (--train-hide)
+SAT_CAP_Q = None  # --sat-cap: fine-tune DOsat bound = this quantile of the target's train DO/DOsat (None = bound at 1.0)
+SAT_CAP = 1.0     # current multiplier on DOsat in the saturation penalty; set per target, 1.0 in pretraining
 TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
@@ -629,7 +631,7 @@ def compute_physics_terms(do_hat_raw, do_last_obs_raw, do_last_mask, chla_for_ph
     denom = fd_valid.sum()
     l_fd = (resid * fd_valid).sum() / denom if denom.item() > 0 else (resid * fd_valid).sum()
 
-    sat = L.do_sat_torch(phys_T, phys_S)
+    sat = L.do_sat_torch(phys_T, phys_S) * SAT_CAP
     raw_sat_resid = do_hat_raw - sat  # signed, UNCLAMPED -- the term's own "residual" (fix 1)
     sat_pen = torch.relu(raw_sat_resid) ** 2
     sdenom = m_T.sum()
@@ -964,6 +966,8 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                 lam_fd_use, lam_sat_use = lam_fd, lam_sat
                 if lambda_mode == "sat_only":  # FD (DO budget) term off, saturation term adaptive
                     lam_fd_use = 0.0
+                if lambda_mode == "fd_only":  # saturation term off, FD term adaptive
+                    lam_sat_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
@@ -1233,6 +1237,8 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
                 lam_fd_use, lam_sat_use = lam_fd, lam_sat
                 if lambda_mode == "sat_only":  # FD (DO budget) term off, saturation term adaptive
                     lam_fd_use = 0.0
+                if lambda_mode == "fd_only":  # saturation term off, FD term adaptive
+                    lam_sat_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
@@ -2114,6 +2120,17 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             df = df.copy()
             df.loc[drop, "do"] = np.nan
             print(f"  [finetune] {name}: --target-keep {TARGET_KEEP}: hid {n_drop} of {len(idx)} DO readings before {cut.date()}")
+        if SAT_CAP_Q is not None:
+            # --sat-cap: productive lakes are supersaturated on real days, so bound the penalty at the
+            # target's own train-period DO/DOsat quantile (never below 1). Uses rows before the test cut only.
+            if test_days <= 0:
+                raise SystemExit("--sat-cap needs --test-days")
+            cut = df["datetime"].max() - pd.Timedelta(days=test_days + D.LOOKBACK + max(args.horizons_list))
+            tr = df[(df["datetime"] < cut) & df["do"].notna() & df["temp"].notna()]
+            ratio = tr["do"].to_numpy() / D.do_sat_np(tr["temp"].to_numpy())
+            globals()["SAT_CAP"] = max(1.0, float(np.quantile(ratio, SAT_CAP_Q))) if len(ratio) else 1.0
+            print(f"  [finetune] {name}: --sat-cap {SAT_CAP_Q}: DOsat bound x{SAT_CAP:.3f} "
+                  f"(from {len(ratio)} train days; {100 * (ratio > 1).mean():.1f}% above DOsat)")
         clim_frac = 0.9
         if test_days > 0:
             d0, d1 = df["datetime"].min(), df["datetime"].max()
@@ -2677,7 +2694,7 @@ def parse_args():
     # every lookback day instead of driving FiLM. Third arm of: global (no site info)
     # vs archetype_input (type as plain input) vs archetype (FiLM).
     # "off" = lambda 0, the physics indispensability arm (B2 round-3).
-    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "balanced", "sat_only", "off"], default="adaptive")
+    ap.add_argument("--lambda", dest="lam", choices=["fixed", "adaptive", "balanced", "sat_only", "fd_only", "off"], default="adaptive")
     # Transfer indispensability arm: discard phase-1 weights, train each
     # target from random init on its own data alone.
     ap.add_argument("--no-transfer", action="store_true")
@@ -2872,6 +2889,8 @@ def parse_args():
                     help="lo,hi: hide this share of window days in each training sample, both phases (E4). Empty = off")
     ap.add_argument("--target-keep", dest="target_keep", type=float, default=None,
                     help="share (0-1] of target DO readings kept before the test period (thinning test). Default all")
+    ap.add_argument("--sat-cap", dest="sat_cap", type=float, default=None,
+                    help="fine-tune saturation bound = this quantile of target train DO/DOsat (e.g. 0.99)")
     ap.add_argument("--gap-stress", dest="gap_stress", action="store_true", default=False,
                     help="after testing, re-score with real window readings hidden (needs an anomaly --do-target)")
     ap.add_argument("--split-ratio", dest="split_ratio", default="",
@@ -2926,6 +2945,10 @@ if __name__ == "__main__":
         if not 0 < args.target_keep <= 1:
             raise SystemExit("--target-keep must be in (0, 1]")
         globals()["TARGET_KEEP"] = args.target_keep
+    if args.sat_cap is not None:
+        if not 0.5 <= args.sat_cap <= 1:
+            raise SystemExit("--sat-cap must be a quantile in [0.5, 1]")
+        globals()["SAT_CAP_Q"] = args.sat_cap
     if args.train_hide:
         globals()["TRAIN_HIDE"] = tuple(float(v) for v in args.train_hide.split(","))
     DO_TARGET_MODE = args.do_target
