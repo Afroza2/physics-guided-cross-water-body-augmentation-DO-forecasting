@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+
+# 2026-11-19: excluded by user decision (98 MB raw figshare zip; researcher contact emails)
+data_build/reference/pgstnn_figshare/pg.zip
+data_build/reference/new_papers_datasets_2026-11-10/dianchi_contacts/
