@@ -6,6 +6,7 @@ first; every other arm is compared only against the control from this same GPU.
     python scripts/run_local_gpu.py                       # control, then all arms, 3 at a time
     python scripts/run_local_gpu.py --arms A_control E2_physics_off --jobs 2
     python scripts/run_local_gpu.py --summary-only
+    python scripts/run_local_gpu.py --batch 2026-11-20 --jobs 3   # lab PC: LST + cold-start, outputs to results/lab_pc_2026-11-20/gpu
 
 Re-running skips finished (arm, seed) pairs. Outputs: results/v3_rerun/local_gpu/.
 """
@@ -59,15 +60,33 @@ ARMS = {
     # pretraining tests rerun on the new control C_satcap (old ones had Mendota stuck at epoch 1)
     'C_no_transfer': '--spatial off --lambda adaptive --sat-cap 0.99 --no-transfer',
 }
+# 2026-11-20: Mendota on local-standard-time days (UTC-6), and cold-start baselines (no augmentation)
+ARMS['C_satcap_lst'] = ARMS['C_satcap'] + ' --mendota-day lst'
+ARMS['C_zero_shot'] = ARMS['C_satcap'] + ' --zero-shot'
+ARMS['C_hist30'] = ARMS['C_satcap'] + ' --target-history-days 30'
+ARMS['C_hist90'] = ARMS['C_satcap'] + ' --target-history-days 90'
 for k, keep in (('60', '0.6'), ('20', '0.2'), ('05', '0.05')):
     ARMS[f'C_T{k}'] = f'--spatial off --lambda adaptive --sat-cap 0.99 --target-keep {keep}'
     ARMS[f'C_T{k}_no_transfer'] = ARMS[f'C_T{k}'] + ' --no-transfer'
 # reference arm each arm is compared with; default A_control
-REF = {'C_no_transfer': 'C_satcap', 'C_T60': 'C_satcap', 'C_T20': 'C_satcap', 'C_T05': 'C_satcap', 'C_T60_no_transfer': 'C_T60', 'C_T20_no_transfer': 'C_T20',
+REF = {'C_satcap_lst': 'C_satcap', 'C_zero_shot': 'C_satcap', 'C_hist30': 'C_satcap', 'C_hist90': 'C_satcap',
+       'C_no_transfer': 'C_satcap', 'C_T60': 'C_satcap', 'C_T20': 'C_satcap', 'C_T05': 'C_satcap', 'C_T60_no_transfer': 'C_T60', 'C_T20_no_transfer': 'C_T20',
        'C_T05_no_transfer': 'C_T05', 'B_balanced_no_transfer': 'B_balanced', 'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
+BATCH_2026_11_20 = ['C_satcap_lst', 'C_zero_shot', 'C_hist30', 'C_hist90']
+LAB_OUT_2026_11_20 = REPO / 'results' / 'lab_pc_2026-11-20' / 'gpu'
+LEGACY_OUT = REPO / 'results' / 'v3_rerun' / 'local_gpu'
+# 2026-11-20 batch: C_satcap reference runs (lab GPU, 2026-11-10), read only
+REF_IN_2026_11_20 = REPO / 'results' / 'lab_pc_2026-11-20' / 'inputs' / 'lab-gpu-results_76a7f4e'
+# inputs the runs read; the batch refuses to start if any is missing or 0 bytes (OneDrive not synced)
+REQUIRED = ['model_v3/run.py', 'model_v3/data.py', 'model_v3/model.py', 'model_v3/losses.py',
+            'model_v3/assets/GA_link_mtx_phy.xlsx',
+            'data/all_wq_v3/ME_LF_wq_v3.csv', 'data/all_wq_v3/ME_HF_wq_v3.csv', 'data/all_wq_v3/ME_HF_wq_v3_lst.csv',
+            'data/all_wq_v3/GA_stations_daily_wq_v3.csv', 'data/all_wq_v3/Ohio_wq_v3.csv',
+            'data/all_wq_v3/Tolo_1997_2004_wq_v3.csv', 'data/all_wq_v3/site_descriptors_v3.csv',
+            'data/pretrain_pool_v1/site_descriptors_pool_v1_arch.csv', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
 BATCH_2026_11_10 = ['A_control_gs', 'P1_absolute_target', 'P2_no_physics', 'T60', 'T60_no_transfer',
                     'T20', 'T20_no_transfer', 'T05', 'T05_no_transfer']
 
@@ -81,8 +100,9 @@ def run_one(arm, seed, gpu):
     env = dict(os.environ, OMP_NUM_THREADS='4', MKL_NUM_THREADS='4', PYTHONUNBUFFERED='1')
     t0 = time.time()
     with open(log, 'w') as fh:
+        extra = ['--out-dir', str(OUT)] if OUT != LEGACY_OUT else []
         subprocess.run([sys.executable, '-u', 'model_v3/run.py', *f'{BASE} {ARMS[arm]}'.split(),
-                        '--seed', str(seed), '--out-name', f'{stem}.csv'],
+                        '--seed', str(seed), '--out-name', f'{stem}.csv', *extra],
                        cwd=REPO, env=env, stdout=fh, stderr=subprocess.STDOUT)
     txt = log.read_text(errors='replace')
     if 'Device: cuda' not in txt:
@@ -93,7 +113,7 @@ def run_one(arm, seed, gpu):
         if not re.search(t + r'\s+DO\s+H=14d:\s+R2=', txt):
             return f'FAIL {stem}: no {t} result, see {log}'
     for f in [*(REPO / 'results/v3_rerun/preds').glob(f'{stem}_*.csv'), REPO / f'results/v3_rerun/{stem}.csv',
-              *(REPO / 'results/v3_rerun/gapstress').glob(f'{stem}_*.csv.gz')]:
+              *(REPO / 'results/v3_rerun/gapstress').glob(f'{stem}_*.csv.gz')] if OUT == LEGACY_OUT else []:
         if f.exists():
             shutil.copy(f, OUT)
     done.write_text(gpu)
@@ -103,7 +123,13 @@ def run_one(arm, seed, gpu):
 def summarize():
     pat = re.compile(r'(Mendota|GA|Ohio|Cahaba)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
     rows, gpus = [], {}
-    for f in OUT.glob('abl_*.done'):
+    dones = list(OUT.glob('abl_*.done'))
+    if OUT != LEGACY_OUT:   # reference arms (C_satcap) come from the earlier lab batch, read only
+        own = {f.name for f in dones}
+        refs = {REF.get(a, 'A_control') for a in ARMS}
+        dones += [f for f in REF_IN_2026_11_20.glob('abl_*.done') if f.name not in own
+                  and re.search(r'abl_(.+)_s\d+\.done', f.name)[1] in refs]
+    for f in dones:
         arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', f.name).groups()
         gpus.setdefault(f.read_text().strip(), set()).add(arm)
         for ln in f.with_suffix('.log').read_text(errors='replace').splitlines():
@@ -147,17 +173,28 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d'], help='run a named batch of arms instead of --arms')
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20'], help='run a named batch of arms instead of --arms')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
     ap.add_argument('--summary-only', action='store_true')
     args = ap.parse_args()
+    global OUT
+    if args.batch == '2026-11-20':
+        OUT = LAB_OUT_2026_11_20
+        bad = [p for p in REQUIRED if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
+        pool = REPO / 'data/pretrain_pool_v1/harmonized'
+        bad += [str(p) for p in pool.glob('*.csv') if p.stat().st_size == 0]
+        if bad:
+            sys.exit('Refusing to start: missing or empty input (OneDrive not synced?):\n  ' + '\n  '.join(bad))
+        if len(list(REF_IN_2026_11_20.glob('abl_C_satcap_s*.done'))) < 5:
+            sys.exit(f'Refusing to start: C_satcap reference runs missing in {REF_IN_2026_11_20} (OneDrive not synced?)')
     OUT.mkdir(parents=True, exist_ok=True)
     if not args.summary_only:
         import torch
         assert torch.cuda.is_available(), 'No CUDA. Install a CUDA build of torch (cu128 or newer for RTX 50xx).'
         gpu = torch.cuda.get_device_name(0)
         print('GPU:', gpu)
-        arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D}[args.batch] if args.batch else args.arms
+        arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
+                '2026-11-20': BATCH_2026_11_20}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

@@ -6,3 +6,6 @@ __pycache__/
 # 2026-11-19: excluded by user decision (98 MB raw figshare zip; researcher contact emails)
 data_build/reference/pgstnn_figshare/pg.zip
 data_build/reference/new_papers_datasets_2026-11-10/dianchi_contacts/
+
+# 2026-11-20: 40 MB of LakeBeD sub-daily extracts for the lab PC (OneDrive carries them); rebuild with data_build/extract_lakebed_pool_subdaily.py
+results/lab_pc_2026-11-20/inputs/lakebed_pool_subdaily/

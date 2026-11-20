@@ -65,6 +65,10 @@ TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; N
 SAT_CAP_Q = None  # --sat-cap: fine-tune DOsat bound = this quantile of the target's train DO/DOsat (None = bound at 1.0)
 SAT_CAP = 1.0     # current multiplier on DOsat in the saturation penalty; set per target, 1.0 in pretraining
 TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
+MENDOTA_DAY = "utc"  # --mendota-day: "utc" = ME_HF_wq_v3.csv (reference), "lst" = ME_HF_wq_v3_lst.csv (UTC-6 days)
+ZERO_SHOT = False  # --zero-shot: no phase 2; pretrained model + pretrain scalers predict the target
+TARGET_HISTORY_DAYS = None  # --target-history-days N: target keeps only its last N days before the test cut
+OUT_DIR = None  # --out-dir: write result CSV, preds/ and gapstress/ here instead of results/v3_rerun
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -195,7 +199,7 @@ def save_test_predictions(args, name, w, test_idx, y_true_te, y_hat, m_te):
             "target": name, "seed": args.seed, "forecast_day": dates[b].date, "station": np.asarray(w["stations"])[s],
             "H": H, "do_obs": y_true_te[b, s, hi], "do_pred": y_hat[b, s, hi],
             "do_today": today_v[b, s], "days_since_real_do": gap[b, s]}))
-    out = REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun") / "preds"
+    out = (OUT_DIR or REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun")) / "preds"
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
     f = out / f"{stem}_{name}.csv"
@@ -281,7 +285,7 @@ def run_gap_stress(args, name, w, test_idx, tensors, predict, clean_pred):
                 "target": name, "seed": args.seed, "place": place, "scope": scope, "K": k, "H": H,
                 "forecast_day": dates[b].date, "station": np.asarray(w["stations"])[st],
                 "do_obs": np.round(yt, 3), "do_pred": np.round(yp, 3)}))
-    out = REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun") / "gapstress"
+    out = (OUT_DIR or REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun")) / "gapstress"
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
     pd.concat(frames, ignore_index=True).to_csv(out / f"{stem}_{name}.csv.gz", index=False)
@@ -392,8 +396,72 @@ def check_ga_edge_alignment():
 # Target registry
 # ---------------------------------------------------------------------
 def load_mendota(dd):
+    if MENDOTA_DAY == "lst":
+        return _load_mendota_lst(dd), None, None
     df = D.load_lake_v3(dd, "ME")
     return df, None, None  # station_col=None (S=1), no coords needed
+
+
+def _load_mendota_lst(dd):
+    """--mendota-day lst: same merge as D.load_lake_v3(dd, "ME") (LF + HF, one row per
+    calendar day, keep the row with fewer NaNs), but the HF file is ME_HF_wq_v3_lst.csv
+    (daily medians on UTC-6 days, data_build/build_mendota_hf_lst_v3.py). LF unchanged."""
+    dd = Path(dd)
+    f_lf, f_hf = dd / "ME_LF_wq_v3.csv", dd / "ME_HF_wq_v3_lst.csv"
+    for f in (f_lf, f_hf):
+        if not f.exists() or f.stat().st_size == 0:
+            raise SystemExit(f"--mendota-day lst: missing or empty {f}")
+    frames = [D.parse_datetime(pd.read_csv(f, low_memory=False)) for f in (f_lf, f_hf)]
+    for c in D.DYN_COLS:
+        for fr in frames:
+            if c not in fr.columns:
+                fr[c] = np.nan
+    m = pd.concat(frames, ignore_index=True, sort=False).sort_values("datetime").reset_index(drop=True)
+    m["_d"] = m["datetime"].dt.date
+    m["_n"] = m[[c for c in D.DYN_COLS if c in m.columns]].isna().sum(axis=1)
+    m = m.sort_values(["_d", "_n"]).drop_duplicates(subset=["_d"], keep="first")
+    print(f"  [Mendota] --mendota-day lst: HF from {f_hf.name}")
+    return m.drop(columns=["_d", "_n"]).sort_values("datetime").reset_index(drop=True)
+
+
+def test_period_bounds(df, station_col, args, test_days):
+    """First test anchor and the --test-days cutoff for this target, from the same panel/window
+    builder the fine-tune uses (build_station_panel_v3 + make_windows_v3 + apply_test_period).
+    The earliest input day of any test window is first_anchor - (LOOKBACK - 1)."""
+    panel = D.build_station_panel_v3(df, station_col, train_frac=0.9, impute=args.impute)
+    if args.missing == "ffill":
+        panel = D.panel_to_ffill_compat(panel)
+    w = D.make_windows_v3(panel, D.LOOKBACK, args.horizons_list, window_mode=args.window,
+                          target_mode=getattr(args, "target_mode", "point"), phys_params=D.get_phys_dict(df))
+    wd = pd.DatetimeIndex(w["dates"])
+    n_cut, _ = apply_test_period(w, args.horizons_list, test_days)
+    return wd[n_cut], wd.max() - pd.Timedelta(days=test_days)
+
+
+def _as_df_tz(ts, df):
+    ts = pd.Timestamp(ts)
+    tz = df["datetime"].dt.tz
+    if tz is None:
+        return ts.tz_localize(None) if ts.tz else ts
+    return ts.tz_convert(tz) if ts.tz else ts.tz_localize(tz)
+
+
+def zero_shot_blank(df, first_test_anchor, lookback):
+    """--zero-shot: hide every target DO reading before the earliest input day of any test window
+    (first_test_anchor - (lookback - 1)). Returns (df copy, cut, n_hidden)."""
+    cut = _as_df_tz(first_test_anchor, df) - pd.Timedelta(days=lookback - 1)
+    hide = (df["datetime"] < cut) & df["do"].notna()
+    out = df.copy()
+    out.loc[hide, "do"] = np.nan
+    return out, cut, int(hide.sum())
+
+
+def history_keep(df, cutoff, lookback, n_days):
+    """--target-history-days N: keep target rows from (cutoff - N - lookback) on. Pre-test window
+    targets end at the --test-days cutoff (embargo), so DO labels cover the last N days before it and
+    the first `lookback` days serve only as inputs."""
+    start = _as_df_tz(cutoff, df) - pd.Timedelta(days=n_days + lookback)
+    return df[df["datetime"] >= start].reset_index(drop=True), start
 
 
 def load_tolo(dd):
@@ -2108,6 +2176,22 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             df = df[df["datetime"] >= pd.Timestamp(t_start, tz=df["datetime"].dt.tz)].reset_index(drop=True)
             print(f"  [finetune] {name}: --target-start {t_start}, {len(df)} rows kept")
         test_days = getattr(args, "test_days", 0)
+        if (ZERO_SHOT or TARGET_HISTORY_DAYS is not None) and test_days <= 0:
+            raise SystemExit("--zero-shot / --target-history-days need --test-days")
+        if ZERO_SHOT or TARGET_HISTORY_DAYS is not None:
+            zs_first, zs_cutoff = test_period_bounds(df, station_col, args, test_days)
+        if TARGET_HISTORY_DAYS is not None:
+            n0 = len(df)
+            df, h_start = history_keep(df, zs_cutoff, D.LOOKBACK, TARGET_HISTORY_DAYS)
+            print(f"  [finetune] {name}: --target-history-days {TARGET_HISTORY_DAYS}: kept rows from "
+                  f"{h_start.date()} ({len(df)} of {n0}); DO readings up to the cutoff {zs_cutoff.date()}: "
+                  f"{int(df.loc[df['datetime'] <= _as_df_tz(zs_cutoff, df), 'do'].notna().sum())} "
+                  f"(first {D.LOOKBACK} d are inputs only)")
+        if ZERO_SHOT:
+            df, zs_cut, n_hidden = zero_shot_blank(df, zs_first, D.LOOKBACK)
+            assert df.loc[df["datetime"] < zs_cut, "do"].notna().sum() == 0
+            print(f"  [finetune] {name}: --zero-shot: hid {n_hidden} DO readings before {zs_cut.date()}; "
+                  f"0 target DO readings remain before the test inputs")
         if TARGET_KEEP is not None:
             # --target-keep: hide a random share of the target's DO readings, only on days before
             # the test period and its lookback, so test inputs and labels are untouched. Draw depends on seed.
@@ -2249,6 +2333,9 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         elif test_days > 0:
             wd = pd.DatetimeIndex(w["dates"])
             n_cut, n_emb = apply_test_period(w, args.horizons_list, test_days)
+            if ZERO_SHOT or TARGET_HISTORY_DAYS is not None:
+                # blanking / truncation must not move the test period
+                assert n_cut < n and wd[n_cut] == zs_first, (name, wd[n_cut] if n_cut < n else None, zs_first)
             print(f"  [finetune] {name}: --test-days {test_days}: test {wd[n_cut].date() if n_cut < n else 'none'}"
                   f"..{wd.max().date()} ({n - n_cut} windows), embargoed "
                   f"{n_emb} pre-test window-horizons, clim_frac={clim_frac:.3f}")
@@ -2268,7 +2355,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         trainval_idx = np.arange(0, n_train)
         X_f = np.nan_to_num(w["X"], nan=0.0)
         Xtr = X_f[trainval_idx]; Xte = X_f[test_idx]
-        sG = Scaler().fit(Xtr.reshape(-1, Xtr.shape[-1]))
+        if ZERO_SHOT:
+            # --zero-shot: input scaler from pretraining (no statistic of the target's own data)
+            sG = tgt_base["sG"]
+        else:
+            sG = Scaler().fit(Xtr.reshape(-1, Xtr.shape[-1]))
         Xtr_s = sG.transform(Xtr.reshape(-1, Xtr.shape[-1])).reshape(Xtr.shape).astype(np.float32)
         if getattr(args, "scale_mode", "train_only") == "per_split":
             sG_test = Scaler().fit(Xte.reshape(-1, Xte.shape[-1]))
@@ -2287,17 +2378,20 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # discipline as the existing X/target scalers.
         if args.do_target == "absolute":
             y_do_log = np.log1p(np.clip(w["y_do"], 0, None))
-            sy_do = fit_target_scaler(y_do_log[trainval_idx], w["m_do"][trainval_idx])
+            sy_do = tgt_base["sy_do"] if ZERO_SHOT else fit_target_scaler(y_do_log[trainval_idx], w["m_do"][trainval_idx])
             y_do_log_s = sy_do.transform(y_do_log.reshape(-1, 1)).reshape(y_do_log.shape).astype(np.float32)
             do_sat_baseline_all = np.zeros_like(w["y_do"], dtype=np.float32)
         else:
+            if ZERO_SHOT:
+                # monthly DO-DOsat departure is fit on target DO; zero-shot uses DOsat(seasonal temp) alone
+                w["seasonal_departure_climatology"][:] = 0.0
             do_sat_baseline_all = compute_do_saturation_baseline(
                 args.do_target,
                 torch.from_numpy(w["seasonal_temp_at_horizon"]).float(),
                 torch.from_numpy(w["median_salinity_at_horizon"]).float(),
                 torch.from_numpy(w["seasonal_departure_climatology"]).float()).numpy().astype(np.float32)
             y_do_anomaly = w["y_do"] - do_sat_baseline_all
-            sy_do = fit_target_scaler(y_do_anomaly[trainval_idx], w["m_do"][trainval_idx])
+            sy_do = tgt_base["sy_do"] if ZERO_SHOT else fit_target_scaler(y_do_anomaly[trainval_idx], w["m_do"][trainval_idx])
             y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
         # --chla-target: "absolute" (default) keeps the original log1p-Chla
         # scaler path byte-identical. "vs_seasonal"/"vs_monod"/"vs_seasonal_
@@ -2544,17 +2638,25 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         # (phys_params computed earlier, alongside the chla baseline --
         # reused here unchanged.)
         epochs_p2 = args.max_epochs_p2 if args.early_stop else args.epochs_p2
-        model, viol_hist, lam_hist, stop_info = train_pistnn(
-            model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
-            epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
-            chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=args.horizons_list,
-            val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
-            spatial_lr=args.spatial_lr, min_epochs=args.min_epochs, val_smooth=args.val_smooth,
-            conv_tol=args.conv_tol, conv_window=args.conv_window, do_target=args.do_target,
-            chla_target=args.chla_target,
-            node_idx_t=train_node_idx, graph_day_sin_t=train_gsin, graph_day_cos_t=train_gcos,
-            val_node_idx=val_node_idx_, val_graph_day_sin=val_gsin_, val_graph_day_cos=val_gcos_,
-            raf_context_t=train_raf, raf_mask_t=train_raf_m, val_raf_context=val_raf, val_raf_mask=val_raf_m)
+        if ZERO_SHOT:
+            # --zero-shot: phase 2 skipped. No target DO reaches any fitted quantity: DO before the
+            # test inputs is NaN (zero_shot_blank), sG / sy_do are the pretraining scalers, the DO
+            # departure climatology is zeroed, and no optimizer step is taken on the target.
+            print(f"  [finetune] {name}: --zero-shot: phase 2 skipped, pretrained weights used as is")
+            viol_hist, lam_hist = [], []
+            stop_info = {"early_stop": False, "stopping_epoch": 0, "best_epoch": 0, "best_val_loss": float("nan")}
+        else:
+            model, viol_hist, lam_hist, stop_info = train_pistnn(
+              model, train_tensors, torch.from_numpy(edge_feats).float(), sy_do, sy_chla, phys_params,
+              epochs_p2, LR_FINETUNE, phase=2, cond_t=cond_train, lambda_mode=args.lam,
+              chla_mode=args.chla, log_prefix=f"[finetune-{name}] ", horizons=args.horizons_list,
+              val_batch=val_tensors, val_cond_t=cond_val, early_stop=args.early_stop, patience=args.patience,
+              spatial_lr=args.spatial_lr, min_epochs=args.min_epochs, val_smooth=args.val_smooth,
+              conv_tol=args.conv_tol, conv_window=args.conv_window, do_target=args.do_target,
+              chla_target=args.chla_target,
+              node_idx_t=train_node_idx, graph_day_sin_t=train_gsin, graph_day_cos_t=train_gcos,
+              val_node_idx=val_node_idx_, val_graph_day_sin=val_gsin_, val_graph_day_cos=val_gcos_,
+              raf_context_t=train_raf, raf_mask_t=train_raf_m, val_raf_context=val_raf, val_raf_mask=val_raf_m)
 
         model.eval()
         test_tensors = sub(test_idx)
@@ -2898,6 +3000,15 @@ def parse_args():
                          "targets crossing both boundaries. Overrides --test-days and --val-frac.")
     ap.add_argument("--target-start", dest="target_start", default="",
                     help="per-target first date, e.g. Mendota=2016-01-01,Ohio=2020-01-01")
+    ap.add_argument("--mendota-day", dest="mendota_day", choices=["utc", "lst"], default="utc",
+                    help="Mendota HF day boundary: utc = ME_HF_wq_v3.csv (default), lst = ME_HF_wq_v3_lst.csv (UTC-6)")
+    ap.add_argument("--zero-shot", dest="zero_shot", action="store_true", default=False,
+                    help="skip phase 2: predict targets with the pretrained model and pretraining scalers; "
+                         "target DO before the test inputs is hidden (needs --test-days)")
+    ap.add_argument("--target-history-days", dest="target_history_days", type=int, default=None,
+                    help="fine-tune each target on only its last N days before the test cut (needs --test-days)")
+    ap.add_argument("--out-dir", dest="out_dir", default="",
+                    help="write the result CSV, preds/ and gapstress/ here instead of results/v3_rerun")
     return ap.parse_args()
 
 
@@ -2908,6 +3019,14 @@ if __name__ == "__main__":
     D.N_HORIZONS = len(args.horizons_list)
     D.ANCHOR_MAX_AGE = args.anchor_max_age
     PERSIST_GAIN_MODE = args.persist_gain_mode
+    MENDOTA_DAY = args.mendota_day
+    ZERO_SHOT = args.zero_shot
+    if args.target_history_days is not None and args.target_history_days < 1:
+        raise SystemExit("--target-history-days must be >= 1")
+    if ZERO_SHOT and args.target_history_days is not None:
+        raise SystemExit("--zero-shot and --target-history-days are exclusive")
+    TARGET_HISTORY_DAYS = args.target_history_days
+    OUT_DIR = Path(args.out_dir).resolve() if args.out_dir else None
     for _kv in filter(None, (s.strip() for s in args.target_start.split(","))):
         _k, _, _v = _kv.partition("=")
         try:
@@ -2975,6 +3094,8 @@ if __name__ == "__main__":
         lakes = D.SOURCE_LAKES
         targets = ["Mendota", "Tolo", "GA", "Ohio"]
         out_dir = REPO_ROOT / "results" / "v3_rerun"
+    if OUT_DIR is not None:
+        out_dir = OUT_DIR
     targets += [t for t in args.extra_targets.split(",") if t]
     out_dir.mkdir(parents=True, exist_ok=True)
 
