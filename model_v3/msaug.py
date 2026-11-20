@@ -251,12 +251,24 @@ def temp_descriptors(dates, temp):
 
 
 # ------------------------------------------------------------------ synthetic frame
+DIEL_DO = ("do_max", "do_min")
+DIEL_T = ("temp_max", "temp_min")
+DIEL_RANGE = ("do_range", "temp_range")
+
+
 def _frame(base_run, do_new, temp_new, sid):
     """Harmonized-format daily frame for a synthetic site: base_run's dates and other channels,
-    DO and temp replaced."""
+    DO and temp replaced. Within-day features (--diel-features), when present, follow the daily shift:
+    DO max/min move by DO' - DO, temp max/min by T' - T, ranges unchanged."""
     f = pd.DataFrame({"date": base_run["datetime"].dt.strftime("%Y-%m-%d")})
     for c in CHANNELS + ["salinity"]:
         f[c] = base_run[c].to_numpy() if c in base_run.columns else np.nan
+    dDO = np.asarray(do_new, float) - base_run["do"].to_numpy(float)
+    dT = np.asarray(temp_new, float) - base_run["temp"].to_numpy(float)
+    for c in DIEL_DO + DIEL_T + DIEL_RANGE:
+        if c in base_run.columns:
+            v = base_run[c].to_numpy(float)
+            f[c] = v + dDO if c in DIEL_DO else (v + dT if c in DIEL_T else v)
     f["do"] = do_new
     f["temp"] = temp_new
     out = D.parse_datetime(f)

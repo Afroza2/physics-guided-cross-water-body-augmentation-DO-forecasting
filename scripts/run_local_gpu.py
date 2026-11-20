@@ -65,17 +65,46 @@ ARMS['C_satcap_lst'] = ARMS['C_satcap'] + ' --mendota-day lst'
 ARMS['C_zero_shot'] = ARMS['C_satcap'] + ' --zero-shot'
 ARMS['C_hist30'] = ARMS['C_satcap'] + ' --target-history-days 30'
 ARMS['C_hist90'] = ARMS['C_satcap'] + ' --target-history-days 90'
+# Step 2 (branch msaug-2026-11-20): augmentation / input arms, each vs C_satcap.
+# --msaug-share 0.4: synthetic windows on top of the balanced real windows, at most 40 % of the total
+# (Yangtze generative-DO paper found 40-60 % best; the share can be swept later).
+AUG = '--msaug-share 0.4 --msaug-decomp mssa'
+ARMS['aug_temporal'] = ARMS['C_satcap'] + f' --msaug temporal {AUG}'
+ARMS['aug_spatial'] = ARMS['C_satcap'] + f' --msaug spatial {AUG}'
+ARMS['aug_both'] = ARMS['C_satcap'] + f' --msaug both {AUG}'
+ARMS['diel_features'] = ARMS['C_satcap'] + ' --diel-features'
+ARMS['diel_features_aug_both'] = ARMS['aug_both'] + ' --diel-features'
+ARMS['components_input'] = ARMS['C_satcap'] + ' --components-input'
 for k, keep in (('60', '0.6'), ('20', '0.2'), ('05', '0.05')):
     ARMS[f'C_T{k}'] = f'--spatial off --lambda adaptive --sat-cap 0.99 --target-keep {keep}'
     ARMS[f'C_T{k}_no_transfer'] = ARMS[f'C_T{k}'] + ' --no-transfer'
 # reference arm each arm is compared with; default A_control
-REF = {'C_satcap_lst': 'C_satcap', 'C_zero_shot': 'C_satcap', 'C_hist30': 'C_satcap', 'C_hist90': 'C_satcap',
+REF = {**{a: 'C_satcap' for a in ('aug_temporal', 'aug_spatial', 'aug_both', 'diel_features', 'diel_features_aug_both',
+                                  'components_input')},
+       'C_satcap_lst': 'C_satcap', 'C_zero_shot': 'C_satcap', 'C_hist30': 'C_satcap', 'C_hist90': 'C_satcap',
        'C_no_transfer': 'C_satcap', 'C_T60': 'C_satcap', 'C_T20': 'C_satcap', 'C_T05': 'C_satcap', 'C_T60_no_transfer': 'C_T60', 'C_T20_no_transfer': 'C_T20',
        'C_T05_no_transfer': 'C_T05', 'B_balanced_no_transfer': 'B_balanced', 'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
 BATCH_2026_11_20 = ['C_satcap_lst', 'C_zero_shot', 'C_hist30', 'C_hist90']
+BATCH_MSAUG = ['aug_temporal', 'aug_spatial', 'aug_both', 'diel_features', 'diel_features_aug_both', 'components_input']
+MSAUG_OUT = REPO / 'results' / 'v3_rerun' / 'msaug_v1' / 'gpu'
+COLDSTART = {'zero_shot': '--zero-shot', 'hist30': '--target-history-days 30', 'hist90': '--target-history-days 90', 'full': ''}
+
+
+def add_coldstart_arms(best):
+    """Cold-start grid with the best augmentation arm (chosen after BATCH_MSAUG): {zero-shot, 30 d, 90 d,
+    full} x best. The no-augmentation side of the grid is the 2026-11-20 batch (C_zero_shot, C_hist30,
+    C_hist90) + C_satcap; 'full' with augmentation is the best arm itself (rerun here only if absent)."""
+    names = []
+    for k, flag in COLDSTART.items():
+        name = f'{best}_{k}' if flag else best
+        ARMS[name] = (ARMS[best] + ' ' + flag).strip()
+        REF[name] = {'zero_shot': 'C_zero_shot', 'hist30': 'C_hist30', 'hist90': 'C_hist90'}.get(k, 'C_satcap')
+        names.append(name)
+    return names
+BATCH_COLDSTART = []  # filled by add_coldstart_arms(--best-aug)
 LAB_OUT_2026_11_20 = REPO / 'results' / 'lab_pc_2026-11-20' / 'gpu'
 LEGACY_OUT = REPO / 'results' / 'v3_rerun' / 'local_gpu'
 # 2026-11-20 batch: C_satcap reference runs (lab GPU, 2026-11-10), read only
@@ -124,11 +153,14 @@ def summarize():
     pat = re.compile(r'(Mendota|GA|Ohio|Cahaba)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
     rows, gpus = [], {}
     dones = list(OUT.glob('abl_*.done'))
-    if OUT != LEGACY_OUT:   # reference arms (C_satcap) come from the earlier lab batch, read only
+    if OUT != LEGACY_OUT:   # reference arms come from earlier lab batches, read only
         own = {f.name for f in dones}
         refs = {REF.get(a, 'A_control') for a in ARMS}
-        dones += [f for f in REF_IN_2026_11_20.glob('abl_*.done') if f.name not in own
-                  and re.search(r'abl_(.+)_s\d+\.done', f.name)[1] in refs]
+        for src in (REF_IN_2026_11_20, LAB_OUT_2026_11_20):
+            new = [f for f in src.glob('abl_*.done') if f.name not in own
+                   and re.search(r'abl_(.+)_s\d+\.done', f.name)[1] in refs]
+            dones += new
+            own |= {f.name for f in new}
     for f in dones:
         arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', f.name).groups()
         gpus.setdefault(f.read_text().strip(), set()).add(arm)
@@ -173,11 +205,24 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20'], help='run a named batch of arms instead of --arms')
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart'],
+                    help='run a named batch of arms instead of --arms')
+    ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
     ap.add_argument('--summary-only', action='store_true')
     args = ap.parse_args()
     global OUT
+    if args.batch == 'coldstart':
+        if not args.best_aug:
+            sys.exit('--batch coldstart needs --best-aug <arm>')
+        BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
+    if args.batch in ('msaug', 'coldstart'):
+        OUT = MSAUG_OUT
+        extra = ['model_v3/msaug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
+        extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
+        bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
+        if bad:
+            sys.exit('Refusing to start: missing or empty input (OneDrive not synced?):\n  ' + '\n  '.join(bad))
     if args.batch == '2026-11-20':
         OUT = LAB_OUT_2026_11_20
         bad = [p for p in REQUIRED if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
@@ -194,7 +239,7 @@ def main():
         gpu = torch.cuda.get_device_name(0)
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
-                '2026-11-20': BATCH_2026_11_20}[args.batch] if args.batch else args.arms
+                '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

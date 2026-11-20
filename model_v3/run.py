@@ -69,6 +69,11 @@ MENDOTA_DAY = "utc"  # --mendota-day: "utc" = ME_HF_wq_v3.csv (reference), "lst"
 ZERO_SHOT = False  # --zero-shot: no phase 2; pretrained model + pretrain scalers predict the target
 TARGET_HISTORY_DAYS = None  # --target-history-days N: target keeps only its last N days before the test cut
 OUT_DIR = None  # --out-dir: write result CSV, preds/ and gapstress/ here instead of results/v3_rerun
+DIEL_FEATS = ["do_max", "do_min", "do_range", "temp_max", "temp_min", "temp_range"]  # --diel-features
+COMP_COLS = ["comp_trend", "comp_seasonal", "comp_synoptic"]  # --components-input
+DIEL_ON = False
+COMP_ON = False
+DIEL_DIR = REPO_ROOT / "data" / "diel_features_v1"
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -422,6 +427,56 @@ def _load_mendota_lst(dd):
     m = m.sort_values(["_d", "_n"]).drop_duplicates(subset=["_d"], keep="first")
     print(f"  [Mendota] --mendota-day lst: HF from {f_hf.name}")
     return m.drop(columns=["_d", "_n"]).sort_values("datetime").reset_index(drop=True)
+
+
+def add_input_channels(df, key, station_col, train_end=None, diel=True):
+    """--diel-features / --components-input: extra input channels appended to D.DYN_COLS (main).
+    diel: merge data/diel_features_v1/<key>.csv (LST-day DO/temp max, min, range; built by
+      data_build/build_diel_features_v1.py) on (station, date). DO features are kept only on days whose
+      daily DO is present in df, so DO hidden by --target-keep / --zero-shot / history never re-enters
+      through them. No file (e.g. Tolo) -> NaN (mask 0).
+    components: msaug.causal_components of the DO/DOsat ratio per station: annual harmonics fit on
+      days <= train_end (None = whole series, pool sites), trailing means only -> day t uses data <= t."""
+    df = df.copy()
+    norm = lambda s: str(s).strip().lstrip("0")
+    st = df[station_col].map(norm) if station_col else pd.Series("SITE0", index=df.index)
+    if DIEL_ON and diel:
+        f = DIEL_DIR / f"{key}.csv"
+        if f.exists() and f.stat().st_size > 0:
+            feat = pd.read_csv(f, dtype={"station": str})
+            feat["station"] = feat["station"].map(norm)
+            feat["date"] = pd.to_datetime(feat["date"]).dt.date
+            left = pd.DataFrame({"date": df["datetime"].dt.date.values, "station": st.values})
+            m = left.merge(feat, on=["date", "station"], how="left")
+            for c in DIEL_FEATS:
+                df[c] = m[c].to_numpy()
+            for c in ("do_max", "do_min", "do_range"):
+                df.loc[df["do"].isna(), c] = np.nan
+        else:
+            for c in DIEL_FEATS:
+                df[c] = np.nan
+    if COMP_ON:
+        import msaug as MS
+        sal = df["salinity"] if "salinity" in df.columns else pd.Series(0.0, index=df.index)
+        r = df["do"].to_numpy(float) / D.do_sat_np(df["temp"].to_numpy(float), sal.fillna(0.0).to_numpy(float))
+        for c in COMP_COLS:
+            df[c] = np.nan
+        for s in st.unique():
+            idx = np.where((st == s).to_numpy())[0]
+            idx = idx[np.argsort(df["datetime"].to_numpy()[idx])]
+            dts = pd.DatetimeIndex(df["datetime"].to_numpy()[idx])
+            dts = dts.tz_localize(None) if dts.tz is not None else dts
+            x = r[idx]
+            if np.isfinite(x).sum() < 30:
+                continue
+            te = dts.max() if train_end is None else pd.Timestamp(train_end)
+            if np.isfinite(x[dts <= te]).sum() < 30:
+                continue
+            comp = MS.causal_components(dts, x, te)
+            for c, k in zip(COMP_COLS, ("trend", "seasonal", "synoptic")):
+                df.loc[df.index[idx], c] = comp[k]
+            df.loc[df.index[idx[~np.isfinite(x)]], COMP_COLS] = np.nan  # no component on a day without DO
+    return df
 
 
 def test_period_bounds(df, station_col, args, test_days):
@@ -1644,12 +1699,14 @@ def _smote_oversample_cell(ws, offsets, pool_n, n_synth, rng_bal, cell, log_pref
           f"k={k} (min(5, pool_n-1))")
 
 
-def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w, phorizons, pool_impute, log_prefix):
-    """--msaug: build synthetic pool sites (model_v3/msaug.py), window them like real pool sites and
-    append to all_w with w["synthetic"] = True. Returns (partition_map, desc_df) copies extended with the
-    synthetic sites: partition from the recomputed thermal class, descriptors = parent row with
-    temp_mean / temp_seasonal_amp recomputed (decision 6). --msaug-share caps the synthetic share of
-    pool windows (before balancing). Writes the per-site decomposition log next to the result CSV."""
+def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, phorizons, pool_impute, log_prefix):
+    """--msaug: build synthetic pool sites (model_v3/msaug.py) and window them like real pool sites
+    (w["synthetic"] = True). Returns (partition_map, desc_df, synthetic windows). partition_map gives each
+    synthetic site its PARENT's partition (no synthetic-only cells; user decision 2026-11-20); the
+    recomputed thermal class is only logged. desc_df rows = parent row with temp_mean / temp_seasonal_amp
+    recomputed (decision 6). The windows are NOT balanced: the caller balances the real windows exactly as
+    without --msaug and then adds these on top up to --msaug-share (_cap_msaug_windows).
+    Writes the per-site decomposition log next to the result CSV."""
     import msaug as MS
     lo_hi = lambda s: tuple(float(v) for v in s.split(","))
     body = {s: (str(desc_df.loc[s, "body_type"]) if s in desc_df.index else "") for s in real_pool_dfs}
@@ -1659,10 +1716,11 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w, phorizo
         dT=lo_hi(args.msaug_dt), seed=args.seed, log=lambda m: print(f"{log_prefix}{m.strip()}"))
     partition_map = dict(partition_map or {})
     desc_df = desc_df.copy()
-    n_real = sum(w["X"].shape[0] for w in all_w)
     new_w = []
     for s in synth:
         sid = s["site_id"]
+        if COMP_ON:
+            s["df"] = add_input_channels(s["df"], sid, None, diel=False)
         panel = D.build_station_panel_v3(s["df"], station_col=None, train_frac=0.9, impute=pool_impute)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
@@ -1673,13 +1731,28 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w, phorizo
             print(f"{log_prefix}[msaug] {sid}: <10 windows, skipped"); continue
         w["lake_id"], w["phys_params"], w["synthetic"] = sid, site_phys, True
         new_w.append(w)
-        partition_map[sid] = s["partition"]
+        partition_map[sid] = partition_map.get(s["parent"], "unknown")
         row = desc_df.loc[s["parent"]].copy()
         row["temp_mean"] = s["descriptors"]["temp_mean"]
         row["temp_seasonal_amp"] = s["descriptors"]["temp_seasonal_amp"]
         desc_df.loc[sid] = row
-        print(f"{log_prefix}[msaug] {sid}: {w['X'].shape[0]} windows, partition {s['partition']}, {s['kind']}")
-    n_syn = sum(w["X"].shape[0] for w in new_w)
+        print(f"{log_prefix}[msaug] {sid}: {w['X'].shape[0]} windows, balancing cell {partition_map[sid]} (parent), "
+              f"recomputed class {s['partition']}, {s['kind']}")
+    out = OUT_DIR or REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun")
+    stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
+    (out / "msaug_logs").mkdir(parents=True, exist_ok=True)
+    site_log.to_csv(out / "msaug_logs" / f"{stem}_decomposition.csv", index=False)
+    pd.DataFrame([dict(site_id=s["site_id"], parent=s["parent"], partition=s["partition"], kind=s["kind"],
+                       **s["descriptors"]) for s in synth]).to_csv(out / "msaug_logs" / f"{stem}_synthetic_sites.csv", index=False)
+    return partition_map, desc_df, new_w
+
+
+def _cap_msaug_windows(args, all_w, synth_w, log_prefix):
+    """Add synthetic windows on top of the (already balanced) real windows. --msaug-share s > 0 keeps at
+    most s / (1 - s) x (balanced real windows) synthetic windows (uniform draw, local RandomState);
+    s = 0 adds all of them."""
+    n_real = sum(w["X"].shape[0] for w in all_w)
+    n_syn = sum(w["X"].shape[0] for w in synth_w)
     share = getattr(args, "msaug_share", 0.0)
     if share > 0 and n_syn > 0:
         cap = int(share / (1.0 - share) * n_real)
@@ -1688,24 +1761,18 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w, phorizo
             keep = np.zeros(n_syn, bool)
             keep[rng.choice(n_syn, size=cap, replace=False)] = True
             off = 0
-            for w in new_w:
+            for w in synth_w:
                 k = keep[off: off + w["X"].shape[0]]
                 off += w["X"].shape[0]
                 for key in _CAT_KEYS:
                     if key in w:
                         w[key] = w[key][k]
-            new_w = [w for w in new_w if w["X"].shape[0] > 0]
-            n_syn = sum(w["X"].shape[0] for w in new_w)
-    all_w.extend(new_w)
-    print(f"{log_prefix}[msaug] mode={args.msaug} decomp={args.msaug_decomp}: {len(new_w)} synthetic sites, "
-          f"{n_syn} windows vs {n_real} real ({100 * n_syn / max(n_real + n_syn, 1):.1f}% synthetic)")
-    out = OUT_DIR or REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun")
-    stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
-    (out / "msaug_logs").mkdir(parents=True, exist_ok=True)
-    site_log.to_csv(out / "msaug_logs" / f"{stem}_decomposition.csv", index=False)
-    pd.DataFrame([dict(site_id=s["site_id"], parent=s["parent"], partition=s["partition"], kind=s["kind"],
-                       **s["descriptors"]) for s in synth]).to_csv(out / "msaug_logs" / f"{stem}_synthetic_sites.csv", index=False)
-    return partition_map, desc_df
+            synth_w = [w for w in synth_w if w["X"].shape[0] > 0]
+            n_syn = sum(w["X"].shape[0] for w in synth_w)
+    all_w.extend(synth_w)
+    print(f"{log_prefix}[msaug] mode={args.msaug} decomp={args.msaug_decomp}: {len(synth_w)} synthetic sites, "
+          f"{n_syn} synthetic windows added on top of {n_real} balanced real windows "
+          f"({100 * n_syn / max(n_real + n_syn, 1):.1f}% synthetic, cap {share})")
 
 
 def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
@@ -1760,6 +1827,8 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         df = D.load_pool_site_v3(POOL_DIR, lid) if pool_mode else D.load_lake_v3(dd, lid)
         if df is None or len(df) < 20:
             print(f"  [pretrain] {lid}: no/short data, skipped"); continue
+        if DIEL_ON or COMP_ON:
+            df = add_input_channels(df, lid, None)
         if real_pool_dfs is not None:
             real_pool_dfs[lid] = df
         panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9, impute=pool_impute)
@@ -1791,10 +1860,10 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     if msaug_on:
         # --msaug (Step 2, model_v3/msaug.py): synthetic pool sites, built from observed pool readings
         # only, windowed exactly like real pool sites. Never added to the hybridgraph roster or the
-        # retrieval archive (those dicts are filled in the real-site loop above only); counted in
-        # partition balancing under their recomputed partition; excluded from every scaler fit below.
-        partition_map, desc_df = _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w,
-                                                  phorizons, pool_impute, log_prefix)
+        # retrieval archive (those dicts are filled in the real-site loop above only); NOT balanced --
+        # added on top of the balanced real windows (_cap_msaug_windows); excluded from every scaler fit.
+        partition_map, desc_df, msaug_w = _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df,
+                                                           phorizons, pool_impute, log_prefix)
 
     # --impute retrieval: build the candidate archive once, from every pool
     # site's own RAW panel (handoff-plan.md Piece 2). Stashed into the
@@ -1821,6 +1890,8 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         # of copying real ones with replacement.
         balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix,
                               mode=getattr(args, "balance", "median"))
+    if msaug_on:
+        _cap_msaug_windows(args, all_w, msaug_w, log_prefix)
 
     # --raf: attach the retrieved cross-site context to each pooled site's
     # windows (after balancing, so SMOTE rows get their own retrieval).
@@ -2298,6 +2369,20 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             globals()["SAT_CAP"] = max(1.0, float(np.quantile(ratio, SAT_CAP_Q))) if len(ratio) else 1.0
             print(f"  [finetune] {name}: --sat-cap {SAT_CAP_Q}: DOsat bound x{SAT_CAP:.3f} "
                   f"(from {len(ratio)} train days; {100 * (ratio > 1).mean():.1f}% above DOsat)")
+        if DIEL_ON or COMP_ON:
+            # after --target-keep / --zero-shot / history, so hidden DO never reaches these channels
+            tr_end = None
+            if COMP_ON:
+                if test_days <= 0:
+                    raise SystemExit("--components-input needs --test-days")
+                _first, _ = test_period_bounds(df, station_col, args, test_days)
+                _first = pd.Timestamp(_first)
+                _first = _first.tz_localize(None) if _first.tz is not None else _first
+                tr_end = _first - pd.Timedelta(days=D.LOOKBACK)  # last day before any test input
+            df = add_input_channels(df, name, station_col, train_end=tr_end)
+            print(f"  [finetune] {name}: extra input channels "
+                  f"{(DIEL_FEATS if DIEL_ON else []) + (COMP_COLS if COMP_ON else [])}"
+                  + (f", component harmonics fit on days <= {tr_end.date()}" if COMP_ON else ""))
         clim_frac = 0.9
         if test_days > 0:
             d0, d1 = df["datetime"].min(), df["datetime"].max()
@@ -3100,6 +3185,10 @@ def parse_args():
     ap.add_argument("--msaug-alpha-seasonal", dest="msaug_alpha_seasonal", default="0.7,1.3")
     ap.add_argument("--msaug-alpha-synoptic", dest="msaug_alpha_synoptic", default="0.5,1.5")
     ap.add_argument("--msaug-dt", dest="msaug_dt", default="-2,2", help="coupled temperature shift range, degC")
+    ap.add_argument("--diel-features", dest="diel_features", action="store_true", default=False,
+                    help="extra inputs: LST-day DO/temp max, min, range (data/diel_features_v1)")
+    ap.add_argument("--components-input", dest="components_input", action="store_true", default=False,
+                    help="extra inputs: causal trend / seasonal / synoptic components of DO/DOsat (msaug.causal_components)")
     ap.add_argument("--out-dir", dest="out_dir", default="",
                     help="write the result CSV, preds/ and gapstress/ here instead of results/v3_rerun")
     return ap.parse_args()
@@ -3120,6 +3209,12 @@ if __name__ == "__main__":
         raise SystemExit("--zero-shot and --target-history-days are exclusive")
     TARGET_HISTORY_DAYS = args.target_history_days
     OUT_DIR = Path(args.out_dir).resolve() if args.out_dir else None
+    DIEL_ON, COMP_ON = args.diel_features, args.components_input
+    if DIEL_ON or COMP_ON:
+        # append (in place: build_station_panel_v3 / make_windows_v3 bind D.DYN_COLS as a default argument)
+        D.DYN_COLS.extend((DIEL_FEATS if DIEL_ON else []) + (COMP_COLS if COMP_ON else []))
+        D.N_DYN = len(D.DYN_COLS)
+        print(f"Input channels: {D.N_DYN} ({', '.join(D.DYN_COLS)})")
     if args.msaug != "off" and not args.pretrain_pool:
         raise SystemExit("--msaug needs --pretrain-pool (it augments pool sites only)")
     if not 0.0 <= args.msaug_share < 1.0:
