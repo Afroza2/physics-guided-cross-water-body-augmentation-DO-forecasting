@@ -9,3 +9,7 @@ data_build/reference/new_papers_datasets_2026-11-10/dianchi_contacts/
 
 # 2026-11-20: 40 MB of LakeBeD sub-daily extracts for the lab PC (OneDrive carries them); rebuild with data_build/extract_lakebed_pool_subdaily.py
 results/lab_pc_2026-11-20/inputs/lakebed_pool_subdaily/
+# 2026-11-20: per-site diel tables (43 MB), rebuilt by scripts/lab_cpu_2026-11-20.py diel --out <this dir>; summaries are tracked
+data_build/reference/diel_rule_test_2026-11-20/monthly_median_rule/*_daily.csv
+data_build/reference/diel_rule_test_2026-11-20/monthly_median_rule/*_hourly_anom.csv
+data_build/reference/diel_rule_test_2026-11-20/monthly_median_rule/*.done
