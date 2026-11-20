@@ -1644,6 +1644,70 @@ def _smote_oversample_cell(ws, offsets, pool_n, n_synth, rng_bal, cell, log_pref
           f"k={k} (min(5, pool_n-1))")
 
 
+def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w, phorizons, pool_impute, log_prefix):
+    """--msaug: build synthetic pool sites (model_v3/msaug.py), window them like real pool sites and
+    append to all_w with w["synthetic"] = True. Returns (partition_map, desc_df) copies extended with the
+    synthetic sites: partition from the recomputed thermal class, descriptors = parent row with
+    temp_mean / temp_seasonal_amp recomputed (decision 6). --msaug-share caps the synthetic share of
+    pool windows (before balancing). Writes the per-site decomposition log next to the result CSV."""
+    import msaug as MS
+    lo_hi = lambda s: tuple(float(v) for v in s.split(","))
+    body = {s: (str(desc_df.loc[s, "body_type"]) if s in desc_df.index else "") for s in real_pool_dfs}
+    synth, site_log = MS.make_synthetic_sites(
+        real_pool_dfs, partition_map or {}, body, args.msaug, decomp=args.msaug_decomp, copies=args.msaug_copies,
+        alpha_seasonal=lo_hi(args.msaug_alpha_seasonal), alpha_synoptic=lo_hi(args.msaug_alpha_synoptic),
+        dT=lo_hi(args.msaug_dt), seed=args.seed, log=lambda m: print(f"{log_prefix}{m.strip()}"))
+    partition_map = dict(partition_map or {})
+    desc_df = desc_df.copy()
+    n_real = sum(w["X"].shape[0] for w in all_w)
+    new_w = []
+    for s in synth:
+        sid = s["site_id"]
+        panel = D.build_station_panel_v3(s["df"], station_col=None, train_frac=0.9, impute=pool_impute)
+        if args.missing == "ffill":
+            panel = D.panel_to_ffill_compat(panel)
+        site_phys = D.get_phys_dict(s["df"])
+        w = D.make_windows_v3(panel, D.LOOKBACK, phorizons, window_mode=args.window,
+                              target_mode=getattr(args, "target_mode", "point"), phys_params=site_phys)
+        if w is None:
+            print(f"{log_prefix}[msaug] {sid}: <10 windows, skipped"); continue
+        w["lake_id"], w["phys_params"], w["synthetic"] = sid, site_phys, True
+        new_w.append(w)
+        partition_map[sid] = s["partition"]
+        row = desc_df.loc[s["parent"]].copy()
+        row["temp_mean"] = s["descriptors"]["temp_mean"]
+        row["temp_seasonal_amp"] = s["descriptors"]["temp_seasonal_amp"]
+        desc_df.loc[sid] = row
+        print(f"{log_prefix}[msaug] {sid}: {w['X'].shape[0]} windows, partition {s['partition']}, {s['kind']}")
+    n_syn = sum(w["X"].shape[0] for w in new_w)
+    share = getattr(args, "msaug_share", 0.0)
+    if share > 0 and n_syn > 0:
+        cap = int(share / (1.0 - share) * n_real)
+        if n_syn > cap:
+            rng = np.random.RandomState(args.seed + 31337)
+            keep = np.zeros(n_syn, bool)
+            keep[rng.choice(n_syn, size=cap, replace=False)] = True
+            off = 0
+            for w in new_w:
+                k = keep[off: off + w["X"].shape[0]]
+                off += w["X"].shape[0]
+                for key in _CAT_KEYS:
+                    if key in w:
+                        w[key] = w[key][k]
+            new_w = [w for w in new_w if w["X"].shape[0] > 0]
+            n_syn = sum(w["X"].shape[0] for w in new_w)
+    all_w.extend(new_w)
+    print(f"{log_prefix}[msaug] mode={args.msaug} decomp={args.msaug_decomp}: {len(new_w)} synthetic sites, "
+          f"{n_syn} windows vs {n_real} real ({100 * n_syn / max(n_real + n_syn, 1):.1f}% synthetic)")
+    out = OUT_DIR or REPO_ROOT / "results" / ("v3_smoke" if args.smoke else "v3_rerun")
+    stem = Path(args.out_name).stem if args.out_name else f"run_s{args.seed}"
+    (out / "msaug_logs").mkdir(parents=True, exist_ok=True)
+    site_log.to_csv(out / "msaug_logs" / f"{stem}_decomposition.csv", index=False)
+    pd.DataFrame([dict(site_id=s["site_id"], parent=s["parent"], partition=s["partition"], kind=s["kind"],
+                       **s["descriptors"]) for s in synth]).to_csv(out / "msaug_logs" / f"{stem}_synthetic_sites.csv", index=False)
+    return partition_map, desc_df
+
+
 def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
                      pool_mode=False, partition_map=None, morph_stats=None):
     # B2 round-2 fix 4: --pretrain-horizons picks the horizon set pretrain
@@ -1685,6 +1749,8 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     raf_mode = getattr(args, "raf", "off")
     pool_panels_for_retrieval = {} if (args.impute == "retrieval" or raf_mode != "off") else None
     pool_impute = "none" if args.impute == "retrieval" else args.impute
+    msaug_on = pool_mode and getattr(args, "msaug", "off") != "off"
+    real_pool_dfs = {} if msaug_on else None  # --msaug: observed pool frames that seed synthetic sites
     for lid in lakes:
         if lid in multistation_site_ids:
             continue
@@ -1694,6 +1760,8 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         df = D.load_pool_site_v3(POOL_DIR, lid) if pool_mode else D.load_lake_v3(dd, lid)
         if df is None or len(df) < 20:
             print(f"  [pretrain] {lid}: no/short data, skipped"); continue
+        if real_pool_dfs is not None:
+            real_pool_dfs[lid] = df
         panel = D.build_station_panel_v3(df, station_col=None, train_frac=0.9, impute=pool_impute)
         if args.missing == "ffill":
             panel = D.panel_to_ffill_compat(panel)
@@ -1719,6 +1787,14 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         print(f"  [pretrain] {lid}: {w['X'].shape[0]} windows")
     if not all_w:
         raise RuntimeError("pretrain: no source lakes produced windows")
+
+    if msaug_on:
+        # --msaug (Step 2, model_v3/msaug.py): synthetic pool sites, built from observed pool readings
+        # only, windowed exactly like real pool sites. Never added to the hybridgraph roster or the
+        # retrieval archive (those dicts are filled in the real-site loop above only); counted in
+        # partition balancing under their recomputed partition; excluded from every scaler fit below.
+        partition_map, desc_df = _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, all_w,
+                                                  phorizons, pool_impute, log_prefix)
 
     # --impute retrieval: build the candidate archive once, from every pool
     # site's own RAW panel (handoff-plan.md Piece 2). Stashed into the
@@ -1789,8 +1865,15 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # scaling GRU_COLS). We scale X in-place (NaN->0 first, matching v2's zero-fill-then-scale order).
     X_all_f = np.nan_to_num(X_all, nan=0.0)
     flat = X_all_f.reshape(-1, X_all_f.shape[-1])
-    sG = Scaler().fit(flat)
+    real_rows = None
+    if msaug_on:
+        # --msaug: scalers see real windows only (decision 5)
+        real_rows = np.concatenate([np.full(w["X"].shape[0], not w.get("synthetic", False)) for w in all_w])
+        sG = Scaler().fit(X_all_f[real_rows].reshape(-1, X_all_f.shape[-1]))
+    else:
+        sG = Scaler().fit(flat)
     X_all_s = sG.transform(flat).reshape(X_all_f.shape).astype(np.float32)
+    _rr = (lambda a: a[real_rows]) if real_rows is not None else (lambda a: a)
 
     # --do-target: "absolute" (default) keeps the original log1p-DO scaler
     # path byte-identical. "vs_saturation"/"vs_saturation_seasonal" instead
@@ -1798,7 +1881,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # (no log1p -- Scaler() directly on the signed value, per plan).
     if args.do_target == "absolute":
         y_do_log = np.log1p(np.clip(y_do_all, 0, None))
-        sy_do = fit_target_scaler(y_do_log, m_do_all)
+        sy_do = fit_target_scaler(_rr(y_do_log), _rr(m_do_all))
         y_do_log_s = sy_do.transform(y_do_log.reshape(-1, 1)).reshape(y_do_log.shape).astype(np.float32)
         do_sat_baseline_all = np.zeros_like(y_do_all, dtype=np.float32)
     else:
@@ -1808,7 +1891,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
             torch.from_numpy(median_sal_all).float(),
             torch.from_numpy(departure_all).float()).numpy().astype(np.float32)
         y_do_anomaly = y_do_all - do_sat_baseline_all
-        sy_do = fit_target_scaler(y_do_anomaly, m_do_all)
+        sy_do = fit_target_scaler(_rr(y_do_anomaly), _rr(m_do_all))
         y_do_log_s = sy_do.transform(y_do_anomaly.reshape(-1, 1)).reshape(y_do_anomaly.shape).astype(np.float32)
     # --chla-target: "absolute" (default) keeps the original log1p-Chla
     # scaler path byte-identical. "vs_seasonal"/"vs_monod"/"vs_seasonal_
@@ -1818,7 +1901,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
     # this scaler/baseline is unused downstream).
     if args.chla_target == "absolute":
         y_chla_log = np.log1p(np.clip(y_chla_all, 0, None))
-        sy_chla = fit_target_scaler(y_chla_log, m_chla_all)
+        sy_chla = fit_target_scaler(_rr(y_chla_log), _rr(m_chla_all))
         y_chla_log_s = sy_chla.transform(y_chla_log.reshape(-1, 1)).reshape(y_chla_log.shape).astype(np.float32)
         chla_baseline_all = np.zeros_like(y_chla_all, dtype=np.float32)
     else:
@@ -1832,7 +1915,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
             harmonic_chla_baseline=torch.from_numpy(harmonic_chla_all).float(),
             monod_site_scale=torch.from_numpy(monod_scale_all).float()).numpy().astype(np.float32)
         y_chla_anomaly = y_chla_all - chla_baseline_all
-        sy_chla = fit_target_scaler(y_chla_anomaly, m_chla_all)
+        sy_chla = fit_target_scaler(_rr(y_chla_anomaly), _rr(m_chla_all))
         y_chla_log_s = sy_chla.transform(y_chla_anomaly.reshape(-1, 1)).reshape(y_chla_anomaly.shape).astype(np.float32)
 
     cond_vecs = None
@@ -3007,6 +3090,16 @@ def parse_args():
                          "target DO before the test inputs is hidden (needs --test-days)")
     ap.add_argument("--target-history-days", dest="target_history_days", type=int, default=None,
                     help="fine-tune each target on only its last N days before the test cut (needs --test-days)")
+    ap.add_argument("--msaug", choices=["off", "temporal", "spatial", "both"], default="off",
+                    help="Step 2 augmentation of pretraining-pool sites (model_v3/msaug.py); needs --pretrain-pool")
+    ap.add_argument("--msaug-decomp", dest="msaug_decomp", choices=["mssa", "harmonic"], default="mssa")
+    ap.add_argument("--msaug-copies", dest="msaug_copies", type=int, default=2,
+                    help="synthetic copies per eligible site (temporal) / per partition (spatial)")
+    ap.add_argument("--msaug-share", dest="msaug_share", type=float, default=0.0,
+                    help="cap on synthetic share of pool windows, e.g. 0.4; 0 = no cap")
+    ap.add_argument("--msaug-alpha-seasonal", dest="msaug_alpha_seasonal", default="0.7,1.3")
+    ap.add_argument("--msaug-alpha-synoptic", dest="msaug_alpha_synoptic", default="0.5,1.5")
+    ap.add_argument("--msaug-dt", dest="msaug_dt", default="-2,2", help="coupled temperature shift range, degC")
     ap.add_argument("--out-dir", dest="out_dir", default="",
                     help="write the result CSV, preds/ and gapstress/ here instead of results/v3_rerun")
     return ap.parse_args()
@@ -3027,6 +3120,10 @@ if __name__ == "__main__":
         raise SystemExit("--zero-shot and --target-history-days are exclusive")
     TARGET_HISTORY_DAYS = args.target_history_days
     OUT_DIR = Path(args.out_dir).resolve() if args.out_dir else None
+    if args.msaug != "off" and not args.pretrain_pool:
+        raise SystemExit("--msaug needs --pretrain-pool (it augments pool sites only)")
+    if not 0.0 <= args.msaug_share < 1.0:
+        raise SystemExit("--msaug-share must be in [0, 1)")
     for _kv in filter(None, (s.strip() for s in args.target_start.split(","))):
         _k, _, _v = _kv.partition("=")
         try:
