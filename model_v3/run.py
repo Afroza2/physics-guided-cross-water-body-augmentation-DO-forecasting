@@ -2358,7 +2358,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             df = df.copy()
             df.loc[drop, "do"] = np.nan
             print(f"  [finetune] {name}: --target-keep {TARGET_KEEP}: hid {n_drop} of {len(idx)} DO readings before {cut.date()}")
-        if SAT_CAP_Q is not None:
+        if SAT_CAP_Q is not None and ZERO_SHOT:
+            # --sat-cap only bounds the fine-tune saturation PENALTY (physics loss); zero-shot never trains
+            globals()["SAT_CAP"] = 1.0
+            print(f"  [finetune] {name}: --sat-cap {SAT_CAP_Q}: not used (--zero-shot, no fine-tuning); bound x1.0")
+        elif SAT_CAP_Q is not None:
             # --sat-cap: productive lakes are supersaturated on real days, so bound the penalty at the
             # target's own train-period DO/DOsat quantile (never below 1). Uses rows before the test cut only.
             if test_days <= 0:
@@ -2811,6 +2815,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             # test inputs is NaN (zero_shot_blank), sG / sy_do are the pretraining scalers, the DO
             # departure climatology is zeroed, and no optimizer step is taken on the target.
             print(f"  [finetune] {name}: --zero-shot: phase 2 skipped, pretrained weights used as is")
+            model = model.to(DEVICE).float()  # train_pistnn does this on every training path; zero-shot skips it
             viol_hist, lam_hist = [], []
             stop_info = {"early_stop": False, "stopping_epoch": 0, "best_epoch": 0, "best_val_loss": float("nan")}
         else:
@@ -2827,6 +2832,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
               raf_context_t=train_raf, raf_mask_t=train_raf_m, val_raf_context=val_raf, val_raf_mask=val_raf_m)
 
         model.eval()
+        assert next(model.parameters()).device.type == DEVICE.type, \
+            f"model on {next(model.parameters()).device}, test inputs go to {DEVICE}"
         test_tensors = sub(test_idx)
         cond_test = cond_t_full[test_idx] if cond_t_full is not None else None
         test_node_idx = node_idx_full[test_idx] if node_idx_full is not None else None

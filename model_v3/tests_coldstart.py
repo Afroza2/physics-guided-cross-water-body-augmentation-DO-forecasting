@@ -73,7 +73,28 @@ def check_mendota_day():
     print(f"OK mendota-day: default reloads identically; lst differs on {(j.utc != j.lst).mean():.1%} of {len(j)} shared DO days")
 
 
+def check_zero_shot_device():
+    """Runs the real zero-shot path end to end (smoke roster, 1 epoch) on R.DEVICE: CUDA when available
+    (lab PC), else CPU. Regression test for the 2026-11-20 crash: the zero-shot model was never moved to
+    the device, so the test forward mixed cuda inputs with cpu weights."""
+    import subprocess
+    import tempfile
+    repo = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo / "scripts"))
+    import run_local_gpu as G
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [sys.executable, "-u", str(repo / "model_v3/run.py"), *f"{G.BASE} {G.ARMS['C_zero_shot']}".split(),
+               "--smoke", "--max-epochs-p1", "1", "--max-epochs-p2", "1", "--seed", "1", "--out-dir", tmp, "--out-name", "zs.csv"]
+        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+        log = r.stdout + r.stderr
+        assert r.returncode == 0, log[-3000:]
+        assert f"Device: {R.DEVICE.type}" in log and "phase 2 skipped" in log
+        assert (Path(tmp) / "preds" / "zs_Mendota.csv").exists()
+    print(f"OK zero-shot end to end on {R.DEVICE.type}: phase 2 skipped, model on the test device, preds written")
+
+
 if __name__ == "__main__":
+    check_zero_shot_device()
     check_zero_shot("Mendota", "2016-01-01")
     check_zero_shot("GA")
     check_zero_shot("Ohio")
