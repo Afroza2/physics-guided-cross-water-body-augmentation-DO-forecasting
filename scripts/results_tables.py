@@ -3,6 +3,7 @@
     python scripts/results_tables.py
         -> results/v3_rerun/RESULTS_TABLES.md        (R2=NSE, RMSE, KGE tables)
         -> results/v3_rerun/RESULTS_TABLES_long.csv  (every arm x group x H x metric, mean / sd / n_seeds)
+        -> results/v3_rerun/RESULTS_TABLES_by_station.csv  (GA and Ohio: every arm x station x H, mean over seeds)
 
 Metrics are recomputed from the saved test predictions (do_obs, do_pred) of finished runs (a .done file
 next to the .log). Formulas are the ones in scripts/lab_cpu_2026-11-20.py score():
@@ -10,6 +11,8 @@ next to the .log). Formulas are the ones in scripts/lab_cpu_2026-11-20.py score(
   beta = mean_pred/mean_obs;  PBIAS = 100 * sum(pred-obs)/sum(obs);  RMSE, MAE in mg/L.
 Ohio = the 13 stations with training labels; Ohio 03145483 (no train-period DO) is its own group (CSV only);
 Ohio_all (14 stations) is used only to check against the R2 / RMSE printed in the run logs.
+A pooled score over many stations also counts between-station differences in mean DO as explained variance
+(reviewer point on pooling the Ohio stations), so GA and Ohio are also scored station by station (Table G).
 Every value is a mean over the seeds listed (1337, 42, 123, 7, 2024). Decision marks use the rule of
 scripts/run_local_gpu.py: |mean gap| > larger seed sd, on seeds finished by both arms.
 Arms with no finished run print as "pending"; re-run after a batch lands.
@@ -27,6 +30,8 @@ DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C
         REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu']                     # spatial ablation on C_satcap
 OUT_MD = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
 OUT_CSV = REPO / 'results/v3_rerun/RESULTS_TABLES_long.csv'
+OUT_ST = REPO / 'results/v3_rerun/RESULTS_TABLES_by_station.csv'
+MULTI = ['GA', 'Ohio']   # multi-station targets
 LAB_METRICS = REPO / 'results/lab_pc_2026-11-20/cpu/metrics/metrics_mean_sd.csv'   # lab PC output, read only (check)
 GROUPS, HS = ['GA', 'Mendota', 'Ohio'], [1, 3, 5, 7, 14]
 NO_TRAIN = {('Ohio', '3145483'): 'Ohio_03145483'}
@@ -68,7 +73,7 @@ def score(o, p):
 
 def load():
     """Per (arm, seed): metrics from the prediction files, plus the R2/RMSE and persistence lines of the log."""
-    rows, logs, pers, seen = [], [], [], set()
+    rows, logs, pers, stn, seen = [], [], [], [], set()
     for d in DIRS:
         for done in sorted(d.glob('abl_*.done')):
             arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', done.name).groups()
@@ -90,11 +95,14 @@ def load():
                 p = pd.read_csv(f, dtype={'station': str})
                 st = p['station'].map(lambda s: str(s).strip().lstrip('0'))
                 p['group'] = [NO_TRAIN.get((t, x), t) for x in st]
+                if t in MULTI:
+                    for (s_, h), g in p.groupby([st, 'H']):
+                        stn.append(dict(arm=arm, seed=int(seed), target=t, station=s_, H=int(h), **score(g['do_obs'], g['do_pred'])))
                 parts = list(p.groupby('group')) + ([(f'{t}_all', p)] if any(tt == t for tt, _ in NO_TRAIN) else [])
                 for grp, gp in parts:
                     for h, g in gp.groupby('H'):
                         rows.append(dict(arm=arm, seed=int(seed), target=grp, H=int(h), **score(g['do_obs'], g['do_pred'])))
-    return pd.DataFrame(rows), pd.DataFrame(logs), pd.DataFrame(pers)
+    return pd.DataFrame(rows), pd.DataFrame(logs), pd.DataFrame(pers), pd.DataFrame(stn)
 
 
 def cell(df, arm, ref, t, h, col, sign):
@@ -114,7 +122,7 @@ def cell(df, arm, ref, t, h, col, sign):
 
 
 def main():
-    df, logs, pers = load()
+    df, logs, pers, stn = load()
     seeds = df.groupby('arm').seed.nunique().to_dict()
     num = ['N', 'RMSE', 'MAE', 'R2_NSE', 'KGE', 'PBIAS']
     g = df.groupby(['arm', 'target', 'H'])[num]
@@ -144,11 +152,39 @@ def main():
             for label, c in (('persistence R2', 'R2_persist'), ('model R2, same cells', 'R2_model_same'), ('persistence RMSE, mg/L', 'RMSE_persist')):
                 out.append(f'| {label} | ' + ' | '.join(f'{p.loc[(t, h), c]:.3f}' if (t, h) in p.index else '' for t in GROUPS for h in HS) + ' |')
             out.append('')
+    # per-station scores: metric per station and seed, then mean over seeds per station
+    num_s = ['N', 'RMSE', 'MAE', 'R2_NSE', 'KGE', 'PBIAS']
+    gs = stn.groupby(['arm', 'target', 'station', 'H'])[num_s]
+    st_long = pd.concat([gs.mean().add_suffix('_mean'), gs.std().add_suffix('_sd'), gs.size().rename('n_seeds')], axis=1).reset_index()
+    st_long.to_csv(OUT_ST, index=False)
+    ref = st_long[st_long.arm == 'C_satcap']
+    out += ['## Table G. Station-by-station scores, reference model (C_satcap)',
+            'Each station is scored on its own test series (per seed, then mean over 5 seeds). Cells: median across stations [min, max].',
+            'Pooled = one score over all stations of the target together (GA 24; Ohio 14, i.e. including 03145483).', '',
+            '| target | stations | metric | ' + ' | '.join(f'H{h}' for h in HS) + ' |', '|---|---|---|' + '---|' * len(HS)]
+    for t in MULTI:
+        r, pooled = ref[ref.target == t], long[(long.arm == 'C_satcap') & (long.target == (f'{t}_all' if f'{t}_all' in set(long.target) else t))]
+        for col, label, _ in METRICS:
+            q = r.groupby('H')[col + '_mean']
+            out.append(f'| {t} | {r.station.nunique()} | {label}, per station | ' + ' | '.join(
+                f'{q.median()[h]:.3f} [{q.min()[h]:.3f}, {q.max()[h]:.3f}]' for h in HS) + ' |')
+            out.append(f'| {t} | | {label}, pooled | ' + ' | '.join(f'{pooled[pooled.H == h][col + "_mean"].iloc[0]:.3f}' for h in HS) + ' |')
+    out += ['', '**Ohio, each station, H7 and H14** (N = test days scored at H7; station 3145483 has no training labels)', '',
+            '| station | N | R2 = NSE H7 | RMSE H7 | KGE H7 | R2 = NSE H14 | RMSE H14 | KGE H14 |', '|---|---|---|---|---|---|---|---|']
+    o = ref[ref.target == 'Ohio'].set_index(['station', 'H'])
+    for s_ in sorted(o.index.get_level_values(0).unique(), key=lambda x: o.loc[(x, 14), 'R2_NSE_mean']):
+        out.append(f'| {s_} | {o.loc[(s_, 7), "N_mean"]:.0f} | ' + ' | '.join(
+            f'{o.loc[(s_, h), c + "_mean"]:.3f}' for h in (7, 14) for c in ('R2_NSE', 'RMSE', 'KGE')) + ' |')
+    out += ['', 'All arms, GA and Ohio, every station and horizon: `RESULTS_TABLES_by_station.csv`.', '']
     out += ['## Not from these runs (separate work)',
             '- PGSTNN on GA: plan and code findings in `project-memory/2026-12-01_pgstnn_clean_rerun_plan.md`; native rerun in `results/baseline_pgstnn_clean/native/`.',
             '- Low-DO event recall / precision (2 mg/L, station p10) for C_satcap and C_T*: `results/lab_pc_2026-11-20/cpu/metrics/`.', '']
     OUT_MD.write_text('\n'.join(out), encoding='utf-8')
     print(f'wrote {OUT_MD.name} and {OUT_CSV.name}: {len(df)} (arm, seed, group, H) rows; finished seeds per arm: {seeds}')
+    sN = stn.groupby(['arm', 'seed', 'target', 'H']).N.sum().reset_index().merge(
+        df.assign(target=df.target.str.replace('_all', '', regex=False))[lambda x: ~df.target.isin(['Ohio', 'Ohio_03145483'])],
+        on=['arm', 'seed', 'target', 'H'], suffixes=('_st', ''))
+    print(f'wrote {OUT_ST.name}: {len(st_long)} (arm, station, H) rows; station N sums vs pooled N: {(sN.N_st != sN.N).sum()} mismatches of {len(sN)}')
     # check 1: recomputed R2 / RMSE (GA, Mendota, Ohio_all) vs the values the runs printed
     tgt = df.assign(target=df.target.str.replace('_all', '', regex=False))[lambda x: ~df.target.isin(['Ohio', 'Ohio_03145483'])]
     c = logs.merge(tgt, on=['arm', 'seed', 'target', 'H'], suffixes=('_log', ''))
