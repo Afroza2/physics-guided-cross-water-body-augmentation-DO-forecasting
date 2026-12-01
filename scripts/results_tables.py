@@ -1,0 +1,129 @@
+"""Results-table skeletons for the DO runs on the lab RTX 5070, rebuilt from the run logs.
+
+    python scripts/results_tables.py            # writes results/v3_rerun/RESULTS_TABLES.md
+
+Reads only finished runs (a .done file next to the .log), from the same folders and with the same
+line pattern and decision rule as scripts/run_local_gpu.py (|mean gap| > larger seed sd, on seeds
+finished by both arms). Arms with no finished seed print as "pending"; re-run after a batch lands
+and the rows fill in. Every R2 is a mean over the listed seeds; Ohio pools all 14 stations
+(03145483 included). Nothing here is single-seed unless the seed count says 1.
+"""
+import re
+from pathlib import Path
+
+import pandas as pd
+
+REPO = Path(__file__).resolve().parents[1]
+DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C_satcap, C_T*, C_T*_no_transfer (2026-11-10)
+        REPO / 'results/lab_pc_2026-11-20/gpu',                               # C_satcap_lst, C_zero_shot, C_hist30/90
+        REPO / 'results/v3_rerun/msaug_v1/gpu',                               # augmentation / input arms, coldstart, lowdata
+        REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu']                     # spatial ablation on C_satcap
+OUT = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
+TARGETS, HS = ['GA', 'Mendota', 'Ohio'], [1, 3, 5, 7, 14]
+MODEL = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
+PERSIST = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+PERSIST R2=([-\d.]+)\s+RMSE=([-\d.]+) vs MODEL R2=([-\d.]+) on N=(\d+)')
+# (title, note, [(arm, reference arm or None)])
+TABLES = [
+    ('Table A. Reference model (C_satcap) and persistence',
+     'Persistence and the model are both scored on the cells that have a real last observation (run-log PERSIST lines).',
+     [('C_satcap', None)]),
+    ('Table B. Pretraining under target thinning (with vs without transfer)',
+     'Each no-transfer arm is compared with the same thinning with transfer.',
+     [('C_T60', 'C_satcap'), ('C_T60_no_transfer', 'C_T60'), ('C_T20', 'C_satcap'), ('C_T20_no_transfer', 'C_T20'),
+      ('C_T05', 'C_satcap'), ('C_T05_no_transfer', 'C_T05')]),
+    ('Table C. Target history (cold start)',
+     'Zero-shot = no fine-tuning; hist30/hist90 = fine-tune on the last 30 / 90 days before the test year.',
+     [('C_zero_shot', 'C_satcap'), ('C_hist30', 'C_satcap'), ('C_hist90', 'C_satcap')]),
+    ('Table D. Augmentation and input arms, full fine-tuning',
+     '',
+     [(a, 'C_satcap') for a in ('aug_temporal', 'aug_spatial', 'aug_both', 'diel_features', 'diel_features_aug_both',
+                                'components_input')]),
+    ('Table E. Augmentation where target data is scarce',
+     'Each arm is compared with the same regime without augmentation.',
+     [('aug_temporal_zero_shot', 'C_zero_shot'), ('aug_temporal_hist30', 'C_hist30'), ('aug_temporal_hist90', 'C_hist90'),
+      ('aug_temporal_T05', 'C_T05'), ('aug_temporal_T20', 'C_T20')]),
+    ('Table F. Spatial module on the reference model',
+     '',
+     [(f'C_spatial_{m}', 'C_satcap') for m in ('gated', 'flow', 'phys', 'hybridgraph')]),
+]
+
+
+def load():
+    rows, pers, src = [], [], {}
+    for d in DIRS:
+        for f in sorted(d.glob('abl_*.done')):
+            arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', f.name).groups()
+            if (arm, seed) in src:      # first folder wins, as in run_local_gpu.summarize
+                continue
+            src[(arm, seed)] = d
+            for ln in f.with_suffix('.log').read_text(errors='replace').splitlines():
+                m = MODEL.search(ln)
+                if m:
+                    rows.append(dict(arm=arm, seed=int(seed), target=m[1], H=int(m[2]), R2=float(m[3]), RMSE=float(m[4]), N=int(m[5])))
+                p = PERSIST.search(ln)
+                if p:
+                    pers.append(dict(arm=arm, seed=int(seed), target=p[1], H=int(p[2]), R2_persist=float(p[3]),
+                                     RMSE_persist=float(p[4]), R2_model_same=float(p[5]), N_same=int(p[6])))
+    return pd.DataFrame(rows), pd.DataFrame(pers), src
+
+
+def cell(df, arm, ref, t, h):
+    a = df[(df.arm == arm) & (df.target == t) & (df.H == h)]
+    if a.empty:
+        return ''
+    if ref is None or ref not in set(df.arm):
+        return f'{a.R2.mean():.3f} ± {a.R2.std():.3f}'
+    r = df[(df.arm == ref) & (df.target == t) & (df.H == h)]
+    both = set(a.seed) & set(r.seed)
+    a, r = a[a.seed.isin(both)], r[r.seed.isin(both)]
+    if len(both) < 2:
+        return f'{a.R2.mean():.3f}'
+    gap, sd = a.R2.mean() - r.R2.mean(), max(a.R2.std(), r.R2.std())
+    mark = '' if abs(gap) <= sd else ' **+**' if gap > 0 else ' **−**'
+    return f'{a.R2.mean():.3f} ({gap:+.3f}){mark}'
+
+
+def main():
+    df, pers, src = load()
+    seeds = df.groupby('arm').seed.nunique().to_dict() if len(df) else {}
+    out = ['# Results tables — DO, lab RTX 5070 runs (generated by scripts/results_tables.py; do not edit by hand)', '',
+           'Source: run logs with a .done file in ' + ', '.join(f'`{d.relative_to(REPO)}`' for d in DIRS) + '.',
+           'R2 = mean over seeds (count in the "seeds" column; seeds 1337, 42, 123, 7, 2024). Flags per arm: `scripts/run_local_gpu.py` (BASE + ARMS).',
+           'Cells with a reference show `mean (arm minus reference)`; **+** arm better, **−** reference better, no mark = tie',
+           '(rule: |gap| > larger seed sd, on seeds finished by both). Ohio = all 14 stations, 03145483 included.',
+           'Test year per target and N per horizon: see the run logs (`--test-days 365`). Blank row = no finished run yet.', '']
+    for title, note, arms in TABLES:
+        out += [f'## {title}', note] if note else [f'## {title}']
+        out += ['', '| arm | vs | seeds | ' + ' | '.join(f'{t} H{h}' for t in TARGETS for h in HS) + ' |',
+                '|---|---|---|' + '---|' * (len(TARGETS) * len(HS))]
+        for arm, ref in arms:
+            n = seeds.get(arm, 0)
+            cells = [cell(df, arm, ref, t, h) for t in TARGETS for h in HS] if n else [''] * (len(TARGETS) * len(HS))
+            out.append(f'| {arm} | {ref or ""} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cells) + ' |')
+        if arms[0][1] is None and len(pers):       # Table A extras
+            p = pers[pers.arm == arms[0][0]].groupby(['target', 'H']).mean(numeric_only=True)
+            a = df[df.arm == arms[0][0]].groupby(['target', 'H']).mean(numeric_only=True)
+            for label, col, src_df, fmt in (('persistence R2 (same cells)', 'R2_persist', p, '{:.3f}'),
+                                            ('model R2 (same cells)', 'R2_model_same', p, '{:.3f}'),
+                                            ('model RMSE, mg/L', 'RMSE', a, '{:.3f}'), ('N test', 'N', a, '{:.0f}')):
+                out.append(f'| {label} | | | ' + ' | '.join(fmt.format(src_df.loc[(t, h), col]) if (t, h) in src_df.index else ''
+                                                             for t in TARGETS for h in HS) + ' |')
+        out.append('')
+    out += ['## Not from these logs (separate work)',
+            '- PGSTNN on GA: no clean number yet. Plan and code findings: `project-memory/2026-12-01_pgstnn_clean_rerun_plan.md`.',
+            '- Full metric set (RMSE/MAE/KGE/bias, Ohio 03145483 separate): `results/lab_pc_2026-11-20/cpu/metrics/`.', '']
+    OUT.write_text('\n'.join(out), encoding='utf-8')
+    print(f'wrote {OUT}  ({len(df)} model rows, arms with finished seeds: {seeds})')
+    # cross-check against the decision files the runner wrote
+    for dec in (REPO / 'results/lab_pc_2026-11-20/gpu/ablation_decisions.csv', REPO / 'results/v3_rerun/msaug_v1/gpu/ablation_decisions.csv'):
+        if not dec.exists():
+            continue
+        d, bad = pd.read_csv(dec), 0
+        for r in d.itertuples():
+            a = df[(df.arm == r.arm) & (df.target == r.target) & (df.H == r.H)].R2.mean()
+            bad += abs(round(a, 3) - r.R2_arm) > 0.0011
+        print(f'cross-check {dec.relative_to(REPO)}: {len(d)} rows, {bad} mismatches in R2_arm')
+
+
+if __name__ == '__main__':
+    main()

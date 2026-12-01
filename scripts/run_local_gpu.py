@@ -7,6 +7,8 @@ first; every other arm is compared only against the control from this same GPU.
     python scripts/run_local_gpu.py --arms A_control E2_physics_off --jobs 2
     python scripts/run_local_gpu.py --summary-only
     python scripts/run_local_gpu.py --batch 2026-11-20 --jobs 3   # lab PC: LST + cold-start, outputs to results/lab_pc_2026-11-20/gpu
+    python scripts/run_local_gpu.py --batch lowdata --jobs 3   # aug_temporal at target-keep 0.05 / 0.2, vs C_T05 / C_T20
+    python scripts/run_local_gpu.py --batch spatial --jobs 3   # spatial gated/flow/phys/hybridgraph on C_satcap
 
 Re-running skips finished (arm, seed) pairs. Outputs: results/v3_rerun/local_gpu/.
 """
@@ -84,6 +86,19 @@ REF = {**{a: 'C_satcap' for a in ('aug_temporal', 'aug_spatial', 'aug_both', 'di
        'C_satcap_lst': 'C_satcap', 'C_zero_shot': 'C_satcap', 'C_hist30': 'C_satcap', 'C_hist90': 'C_satcap',
        'C_no_transfer': 'C_satcap', 'C_T60': 'C_satcap', 'C_T20': 'C_satcap', 'C_T05': 'C_satcap', 'C_T60_no_transfer': 'C_T60', 'C_T20_no_transfer': 'C_T20',
        'C_T05_no_transfer': 'C_T05', 'B_balanced_no_transfer': 'B_balanced', 'T60_no_transfer': 'T60', 'T20_no_transfer': 'T20', 'T05_no_transfer': 'T05'}
+# 2026-12-01 Step A.3 (project-memory/2026-12-01_msaug_null_diagnosis_and_plan.md): the best augmentation arm in
+# the thinned-target regime. Compared with the same thinning without augmentation (C_T05 / C_T20, lab GPU 2026-11-10).
+for k in ('05', '20'):
+    ARMS[f'aug_temporal_T{k}'] = ARMS[f'C_T{k}'] + f' --msaug temporal {AUG}'
+    REF[f'aug_temporal_T{k}'] = f'C_T{k}'
+BATCH_LOWDATA = ['aug_temporal_T05', 'aug_temporal_T20']
+# 2026-12-01 Step D.9 (reviewer point P3): spatial-module ablation on the C_satcap reference. 'off' is C_satcap itself.
+SPATIAL_MODES = ('gated', 'flow', 'phys', 'hybridgraph')
+for m in SPATIAL_MODES:
+    ARMS[f'C_spatial_{m}'] = ARMS['C_satcap'].replace('--spatial off', f'--spatial {m}')
+    REF[f'C_spatial_{m}'] = 'C_satcap'
+BATCH_SPATIAL = [f'C_spatial_{m}' for m in SPATIAL_MODES]
+SPATIAL_OUT = REPO / 'results' / 'v3_rerun' / 'spatial_csatcap_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -205,7 +220,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -216,7 +231,7 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart'):
+    if args.batch in ('msaug', 'coldstart', 'lowdata'):
         OUT = MSAUG_OUT
         extra = ['model_v3/msaug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
@@ -232,6 +247,11 @@ def main():
             sys.exit('Refusing to start: missing or empty input (OneDrive not synced?):\n  ' + '\n  '.join(bad))
         if len(list(REF_IN_2026_11_20.glob('abl_C_satcap_s*.done'))) < 5:
             sys.exit(f'Refusing to start: C_satcap reference runs missing in {REF_IN_2026_11_20} (OneDrive not synced?)')
+    if args.batch == 'spatial':
+        OUT = SPATIAL_OUT
+        bad = [p for p in REQUIRED if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
+        if bad:
+            sys.exit('Refusing to start: missing or empty input (OneDrive not synced?):\n  ' + '\n  '.join(bad))
     OUT.mkdir(parents=True, exist_ok=True)
     if not args.summary_only:
         import torch
@@ -239,7 +259,8 @@ def main():
         gpu = torch.cuda.get_device_name(0)
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
-                '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART}[args.batch] if args.batch else args.arms
+                '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:
