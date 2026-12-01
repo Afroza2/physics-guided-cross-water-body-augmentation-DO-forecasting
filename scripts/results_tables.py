@@ -1,16 +1,23 @@
-"""Results-table skeletons for the DO runs on the lab RTX 5070, rebuilt from the run logs.
+"""Results tables for the DO runs on the lab RTX 5070: R2 (= NSE), RMSE, KGE, MAE, PBIAS per arm.
 
-    python scripts/results_tables.py            # writes results/v3_rerun/RESULTS_TABLES.md
+    python scripts/results_tables.py
+        -> results/v3_rerun/RESULTS_TABLES.md        (R2=NSE, RMSE, KGE tables)
+        -> results/v3_rerun/RESULTS_TABLES_long.csv  (every arm x group x H x metric, mean / sd / n_seeds)
 
-Reads only finished runs (a .done file next to the .log), from the same folders and with the same
-line pattern and decision rule as scripts/run_local_gpu.py (|mean gap| > larger seed sd, on seeds
-finished by both arms). Arms with no finished seed print as "pending"; re-run after a batch lands
-and the rows fill in. Every R2 is a mean over the listed seeds; Ohio pools all 14 stations
-(03145483 included). Nothing here is single-seed unless the seed count says 1.
+Metrics are recomputed from the saved test predictions (do_obs, do_pred) of finished runs (a .done file
+next to the .log). Formulas are the ones in scripts/lab_cpu_2026-11-20.py score():
+  R2 = NSE = 1 - SSE/SST;  KGE = 1 - sqrt((r-1)^2 + (alpha-1)^2 + (beta-1)^2), alpha = sd_pred/sd_obs,
+  beta = mean_pred/mean_obs;  PBIAS = 100 * sum(pred-obs)/sum(obs);  RMSE, MAE in mg/L.
+Ohio = the 13 stations with training labels; Ohio 03145483 (no train-period DO) is its own group (CSV only);
+Ohio_all (14 stations) is used only to check against the R2 / RMSE printed in the run logs.
+Every value is a mean over the seeds listed (1337, 42, 123, 7, 2024). Decision marks use the rule of
+scripts/run_local_gpu.py: |mean gap| > larger seed sd, on seeds finished by both arms.
+Arms with no finished run print as "pending"; re-run after a batch lands.
 """
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 REPO = Path(__file__).resolve().parents[1]
@@ -18,15 +25,17 @@ DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C
         REPO / 'results/lab_pc_2026-11-20/gpu',                               # C_satcap_lst, C_zero_shot, C_hist30/90
         REPO / 'results/v3_rerun/msaug_v1/gpu',                               # augmentation / input arms, coldstart, lowdata
         REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu']                     # spatial ablation on C_satcap
-OUT = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
-TARGETS, HS = ['GA', 'Mendota', 'Ohio'], [1, 3, 5, 7, 14]
+OUT_MD = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
+OUT_CSV = REPO / 'results/v3_rerun/RESULTS_TABLES_long.csv'
+LAB_METRICS = REPO / 'results/lab_pc_2026-11-20/cpu/metrics/metrics_mean_sd.csv'   # lab PC output, read only (check)
+GROUPS, HS = ['GA', 'Mendota', 'Ohio'], [1, 3, 5, 7, 14]
+NO_TRAIN = {('Ohio', '3145483'): 'Ohio_03145483'}
+METRICS = [('R2_NSE', 'R2 = NSE', +1), ('RMSE', 'RMSE, mg/L', -1), ('KGE', 'KGE', +1)]   # sign: +1 higher is better
 MODEL = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
 PERSIST = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+PERSIST R2=([-\d.]+)\s+RMSE=([-\d.]+) vs MODEL R2=([-\d.]+) on N=(\d+)')
 # (title, note, [(arm, reference arm or None)])
 TABLES = [
-    ('Table A. Reference model (C_satcap) and persistence',
-     'Persistence and the model are both scored on the cells that have a real last observation (run-log PERSIST lines).',
-     [('C_satcap', None)]),
+    ('Table A. Reference model (C_satcap)', '', [('C_satcap', None)]),
     ('Table B. Pretraining under target thinning (with vs without transfer)',
      'Each no-transfer arm is compared with the same thinning with transfer.',
      [('C_T60', 'C_satcap'), ('C_T60_no_transfer', 'C_T60'), ('C_T20', 'C_satcap'), ('C_T20_no_transfer', 'C_T20'),
@@ -34,95 +43,122 @@ TABLES = [
     ('Table C. Target history (cold start)',
      'Zero-shot = no fine-tuning; hist30/hist90 = fine-tune on the last 30 / 90 days before the test year.',
      [('C_zero_shot', 'C_satcap'), ('C_hist30', 'C_satcap'), ('C_hist90', 'C_satcap')]),
-    ('Table D. Augmentation and input arms, full fine-tuning',
-     '',
+    ('Table D. Augmentation and input arms, full fine-tuning', '',
      [(a, 'C_satcap') for a in ('aug_temporal', 'aug_spatial', 'aug_both', 'diel_features', 'diel_features_aug_both',
                                 'components_input')]),
     ('Table E. Augmentation where target data is scarce',
      'Each arm is compared with the same regime without augmentation.',
      [('aug_temporal_zero_shot', 'C_zero_shot'), ('aug_temporal_hist30', 'C_hist30'), ('aug_temporal_hist90', 'C_hist90'),
       ('aug_temporal_T05', 'C_T05'), ('aug_temporal_T20', 'C_T20')]),
-    ('Table F. Spatial module on the reference model',
-     '',
+    ('Table F. Spatial module on the reference model', '',
      [(f'C_spatial_{m}', 'C_satcap') for m in ('gated', 'flow', 'phys', 'hybridgraph')]),
 ]
 
 
+def score(o, p):
+    o, p = np.asarray(o, float), np.asarray(p, float)
+    e = p - o
+    r = np.corrcoef(o, p)[0, 1] if len(o) > 1 and o.std() > 0 and p.std() > 0 else np.nan
+    a = p.std() / o.std() if o.std() > 0 else np.nan
+    b = p.mean() / o.mean() if o.mean() != 0 else np.nan
+    return dict(N=len(o), RMSE=np.sqrt(np.mean(e ** 2)), MAE=np.mean(np.abs(e)),
+                R2_NSE=1 - np.sum(e ** 2) / np.sum((o - o.mean()) ** 2) if o.std() > 0 else np.nan,
+                KGE=1 - np.sqrt((r - 1) ** 2 + (a - 1) ** 2 + (b - 1) ** 2), PBIAS=100 * e.sum() / o.sum())
+
+
 def load():
-    rows, pers, src = [], [], {}
+    """Per (arm, seed): metrics from the prediction files, plus the R2/RMSE and persistence lines of the log."""
+    rows, logs, pers, seen = [], [], [], set()
     for d in DIRS:
-        for f in sorted(d.glob('abl_*.done')):
-            arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', f.name).groups()
-            if (arm, seed) in src:      # first folder wins, as in run_local_gpu.summarize
+        for done in sorted(d.glob('abl_*.done')):
+            arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', done.name).groups()
+            if (arm, seed) in seen:      # first folder wins, as in run_local_gpu.summarize
                 continue
-            src[(arm, seed)] = d
-            for ln in f.with_suffix('.log').read_text(errors='replace').splitlines():
+            seen.add((arm, seed))
+            for ln in done.with_suffix('.log').read_text(errors='replace').splitlines():
                 m = MODEL.search(ln)
                 if m:
-                    rows.append(dict(arm=arm, seed=int(seed), target=m[1], H=int(m[2]), R2=float(m[3]), RMSE=float(m[4]), N=int(m[5])))
+                    logs.append(dict(arm=arm, seed=int(seed), target=m[1], H=int(m[2]), R2=float(m[3]), RMSE=float(m[4]), N=int(m[5])))
                 p = PERSIST.search(ln)
                 if p:
                     pers.append(dict(arm=arm, seed=int(seed), target=p[1], H=int(p[2]), R2_persist=float(p[3]),
-                                     RMSE_persist=float(p[4]), R2_model_same=float(p[5]), N_same=int(p[6])))
-    return pd.DataFrame(rows), pd.DataFrame(pers), src
+                                     RMSE_persist=float(p[4]), R2_model_same=float(p[5])))
+            for t in GROUPS:
+                f = next((x for x in (d / f'abl_{arm}_s{seed}_{t}.csv', d / 'preds' / f'abl_{arm}_s{seed}_{t}.csv') if x.exists()), None)
+                if f is None:
+                    continue
+                p = pd.read_csv(f, dtype={'station': str})
+                st = p['station'].map(lambda s: str(s).strip().lstrip('0'))
+                p['group'] = [NO_TRAIN.get((t, x), t) for x in st]
+                parts = list(p.groupby('group')) + ([(f'{t}_all', p)] if any(tt == t for tt, _ in NO_TRAIN) else [])
+                for grp, gp in parts:
+                    for h, g in gp.groupby('H'):
+                        rows.append(dict(arm=arm, seed=int(seed), target=grp, H=int(h), **score(g['do_obs'], g['do_pred'])))
+    return pd.DataFrame(rows), pd.DataFrame(logs), pd.DataFrame(pers)
 
 
-def cell(df, arm, ref, t, h):
+def cell(df, arm, ref, t, h, col, sign):
     a = df[(df.arm == arm) & (df.target == t) & (df.H == h)]
     if a.empty:
         return ''
     if ref is None or ref not in set(df.arm):
-        return f'{a.R2.mean():.3f} ± {a.R2.std():.3f}'
+        return f'{a[col].mean():.3f} ± {a[col].std():.3f}'
     r = df[(df.arm == ref) & (df.target == t) & (df.H == h)]
     both = set(a.seed) & set(r.seed)
     a, r = a[a.seed.isin(both)], r[r.seed.isin(both)]
     if len(both) < 2:
-        return f'{a.R2.mean():.3f}'
-    gap, sd = a.R2.mean() - r.R2.mean(), max(a.R2.std(), r.R2.std())
-    mark = '' if abs(gap) <= sd else ' **+**' if gap > 0 else ' **−**'
-    return f'{a.R2.mean():.3f} ({gap:+.3f}){mark}'
+        return f'{a[col].mean():.3f}'
+    gap, sd = a[col].mean() - r[col].mean(), max(a[col].std(), r[col].std())
+    mark = '' if abs(gap) <= sd else ' **+**' if gap * sign > 0 else ' **−**'
+    return f'{a[col].mean():.3f} ({gap:+.3f}){mark}'
 
 
 def main():
-    df, pers, src = load()
-    seeds = df.groupby('arm').seed.nunique().to_dict() if len(df) else {}
+    df, logs, pers = load()
+    seeds = df.groupby('arm').seed.nunique().to_dict()
+    num = ['N', 'RMSE', 'MAE', 'R2_NSE', 'KGE', 'PBIAS']
+    g = df.groupby(['arm', 'target', 'H'])[num]
+    long = pd.concat([g.mean().add_suffix('_mean'), g.std().add_suffix('_sd'), g.size().rename('n_seeds')], axis=1).reset_index()
+    long.to_csv(OUT_CSV, index=False)
+    cols = ' | '.join(f'{t} H{h}' for t in GROUPS for h in HS)
     out = ['# Results tables — DO, lab RTX 5070 runs (generated by scripts/results_tables.py; do not edit by hand)', '',
-           'Source: run logs with a .done file in ' + ', '.join(f'`{d.relative_to(REPO)}`' for d in DIRS) + '.',
-           'R2 = mean over seeds (count in the "seeds" column; seeds 1337, 42, 123, 7, 2024). Flags per arm: `scripts/run_local_gpu.py` (BASE + ARMS).',
+           'Source: saved test predictions of runs with a .done file in ' + ', '.join(f'`{d.relative_to(REPO)}`' for d in DIRS) + '.',
+           'Each value = mean over seeds (count in the "seeds" column; seeds 1337, 42, 123, 7, 2024). Flags per arm: `scripts/run_local_gpu.py` (BASE + ARMS).',
+           'R2 = NSE = 1 − SSE/SST. KGE = 1 − sqrt((r−1)² + (α−1)² + (β−1)²). RMSE in mg/L. MAE, PBIAS, N and Ohio 03145483: `RESULTS_TABLES_long.csv`.',
+           'Ohio = 13 stations with training labels (03145483 separate, CSV only). Test window: 365 days per target (`--test-days 365`).',
            'Cells with a reference show `mean (arm minus reference)`; **+** arm better, **−** reference better, no mark = tie',
-           '(rule: |gap| > larger seed sd, on seeds finished by both). Ohio = all 14 stations, 03145483 included.',
-           'Test year per target and N per horizon: see the run logs (`--test-days 365`). Blank row = no finished run yet.', '']
+           '(rule: |gap| > larger seed sd, on seeds finished by both; for RMSE lower is better). Blank row = no finished run yet.', '']
     for title, note, arms in TABLES:
-        out += [f'## {title}', note] if note else [f'## {title}']
-        out += ['', '| arm | vs | seeds | ' + ' | '.join(f'{t} H{h}' for t in TARGETS for h in HS) + ' |',
-                '|---|---|---|' + '---|' * (len(TARGETS) * len(HS))]
-        for arm, ref in arms:
-            n = seeds.get(arm, 0)
-            cells = [cell(df, arm, ref, t, h) for t in TARGETS for h in HS] if n else [''] * (len(TARGETS) * len(HS))
-            out.append(f'| {arm} | {ref or ""} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cells) + ' |')
-        if arms[0][1] is None and len(pers):       # Table A extras
+        out += [f'## {title}'] + ([note] if note else []) + ['']
+        for col, label, sign in METRICS:
+            out += [f'**{label}**', '', f'| arm | vs | seeds | {cols} |', '|---|---|---|' + '---|' * (len(GROUPS) * len(HS))]
+            for arm, ref in arms:
+                n = seeds.get(arm, 0)
+                cells = [cell(df, arm, ref, t, h, col, sign) if n else '' for t in GROUPS for h in HS]
+                out.append(f'| {arm} | {ref or ""} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cells) + ' |')
+            out.append('')
+        if arms[0][1] is None and len(pers):   # persistence, from the run logs
             p = pers[pers.arm == arms[0][0]].groupby(['target', 'H']).mean(numeric_only=True)
-            a = df[df.arm == arms[0][0]].groupby(['target', 'H']).mean(numeric_only=True)
-            for label, col, src_df, fmt in (('persistence R2 (same cells)', 'R2_persist', p, '{:.3f}'),
-                                            ('model R2 (same cells)', 'R2_model_same', p, '{:.3f}'),
-                                            ('model RMSE, mg/L', 'RMSE', a, '{:.3f}'), ('N test', 'N', a, '{:.0f}')):
-                out.append(f'| {label} | | | ' + ' | '.join(fmt.format(src_df.loc[(t, h), col]) if (t, h) in src_df.index else ''
-                                                             for t in TARGETS for h in HS) + ' |')
-        out.append('')
-    out += ['## Not from these logs (separate work)',
-            '- PGSTNN on GA: no clean number yet. Plan and code findings: `project-memory/2026-12-01_pgstnn_clean_rerun_plan.md`.',
-            '- Full metric set (RMSE/MAE/KGE/bias, Ohio 03145483 separate): `results/lab_pc_2026-11-20/cpu/metrics/`.', '']
-    OUT.write_text('\n'.join(out), encoding='utf-8')
-    print(f'wrote {OUT}  ({len(df)} model rows, arms with finished seeds: {seeds})')
-    # cross-check against the decision files the runner wrote
-    for dec in (REPO / 'results/lab_pc_2026-11-20/gpu/ablation_decisions.csv', REPO / 'results/v3_rerun/msaug_v1/gpu/ablation_decisions.csv'):
-        if not dec.exists():
-            continue
-        d, bad = pd.read_csv(dec), 0
-        for r in d.itertuples():
-            a = df[(df.arm == r.arm) & (df.target == r.target) & (df.H == r.H)].R2.mean()
-            bad += abs(round(a, 3) - r.R2_arm) > 0.0011
-        print(f'cross-check {dec.relative_to(REPO)}: {len(d)} rows, {bad} mismatches in R2_arm')
+            out += ['**Persistence vs model on the same cells** (cells with a real last observation; from the run-log PERSIST lines; Ohio here = all 14 stations)', '',
+                    f'| row | {cols} |', '|---|' + '---|' * (len(GROUPS) * len(HS))]
+            for label, c in (('persistence R2', 'R2_persist'), ('model R2, same cells', 'R2_model_same'), ('persistence RMSE, mg/L', 'RMSE_persist')):
+                out.append(f'| {label} | ' + ' | '.join(f'{p.loc[(t, h), c]:.3f}' if (t, h) in p.index else '' for t in GROUPS for h in HS) + ' |')
+            out.append('')
+    out += ['## Not from these runs (separate work)',
+            '- PGSTNN on GA: plan and code findings in `project-memory/2026-12-01_pgstnn_clean_rerun_plan.md`; native rerun in `results/baseline_pgstnn_clean/native/`.',
+            '- Low-DO event recall / precision (2 mg/L, station p10) for C_satcap and C_T*: `results/lab_pc_2026-11-20/cpu/metrics/`.', '']
+    OUT_MD.write_text('\n'.join(out), encoding='utf-8')
+    print(f'wrote {OUT_MD.name} and {OUT_CSV.name}: {len(df)} (arm, seed, group, H) rows; finished seeds per arm: {seeds}')
+    # check 1: recomputed R2 / RMSE (GA, Mendota, Ohio_all) vs the values the runs printed
+    tgt = df.assign(target=df.target.str.replace('_all', '', regex=False))[lambda x: ~df.target.isin(['Ohio', 'Ohio_03145483'])]
+    c = logs.merge(tgt, on=['arm', 'seed', 'target', 'H'], suffixes=('_log', ''))
+    print(f'check vs run logs: {len(c)} rows of {len(logs)} log rows, max |dR2|={abs(c.R2 - c.R2_NSE).max():.2g}, '
+          f'max |dRMSE|={abs(c.RMSE_log - c.RMSE).max():.2g}, N mismatches={(c.N_log != c.N).sum()}')
+    # check 2: vs the lab PC metrics file for the arms it holds
+    if LAB_METRICS.exists():
+        c = pd.read_csv(LAB_METRICS).merge(long, on=['arm', 'target', 'H'], suffixes=('_lab', ''))
+        print(f'check vs {LAB_METRICS.relative_to(REPO)}: {len(c)} rows, max |d| ' +
+              ', '.join(f'{k}={abs(c[k + "_mean_lab"] - c[k + "_mean"]).max():.2g}' for k in ('R2_NSE', 'RMSE', 'KGE', 'MAE', 'PBIAS')))
 
 
 if __name__ == '__main__':
