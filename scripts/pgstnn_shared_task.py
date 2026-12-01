@@ -104,10 +104,14 @@ def main():
     ap.add_argument('--work', required=True, help='scratch folder outside OneDrive (rebuilt each run)')
     ap.add_argument('--in-lens', default='12,14', help='12 = author default; 14 = PISTNN lookback')
     ap.add_argument('--epochs', type=int, default=100, help='100 = author default')
+    ap.add_argument('--setups', default='train_all,train_val', help='subset of train_all,train_val')
     args = ap.parse_args()
     global OUT
     if args.epochs != 100:
         OUT = OUT / f'epochs{args.epochs}'
+    setups = args.setups.split(',')
+    if len(setups) == 1:
+        OUT = OUT.parent / (OUT.name + '_' + setups[0])
     work = Path(args.work)
     shutil.rmtree(work, ignore_errors=True)
     idx, stations, log = build(work)
@@ -127,6 +131,8 @@ def main():
         log.append(f'in_len {in_len}: pre-test windows {n_pre} (train_all), train_val {n_tr_val} train + {n_pre - n_tr_val} validation; '
                    f'windows total {n_rows - in_len - OUT_LEN}')
         for setup, train_size in (('train_all', n_pre), ('train_val', n_tr_val)):
+            if setup not in setups:
+                continue
             for seed in SEEDS:
                 pre, obs, rmse = run_author(work, in_len, train_size, n_rows, seed, args.epochs)
                 origin = np.arange(train_size, train_size + pre.shape[1]) + in_len - 1      # day index of last input day
