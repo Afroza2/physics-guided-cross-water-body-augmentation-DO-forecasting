@@ -99,6 +99,24 @@ for m in SPATIAL_MODES:
     REF[f'C_spatial_{m}'] = 'C_satcap'
 BATCH_SPATIAL = [f'C_spatial_{m}' for m in SPATIAL_MODES]
 SPATIAL_OUT = REPO / 'results' / 'v3_rerun' / 'spatial_csatcap_v1' / 'gpu'
+# 2026-12-01 pool v2 (river-extended pretraining pool, data/pretrain_pool_v2_rivers): same arms on the extended pool,
+# and temporal MSSA augmentation restricted to river donors with gaps <= 3 d filled.
+POOL2 = ' --pool-dir data/pretrain_pool_v2_rivers'
+RIV = ' --msaug-gap-fill 3 --msaug-cells river'
+for k in ('05', '20'):
+    ARMS[f'C_T{k}_pool2'] = ARMS[f'C_T{k}'] + POOL2
+    ARMS[f'augriv_T{k}_pool2'] = ARMS[f'C_T{k}'] + POOL2 + f' --msaug temporal {AUG}' + RIV
+    REF[f'C_T{k}_pool2'] = f'C_T{k}'
+    REF[f'augriv_T{k}_pool2'] = f'C_T{k}_pool2'
+ARMS['C_hist30_pool2'] = ARMS['C_hist30'] + POOL2
+ARMS['augriv_hist30_pool2'] = ARMS['C_hist30'] + POOL2 + f' --msaug temporal {AUG}' + RIV
+REF['C_hist30_pool2'] = 'C_hist30'
+REF['augriv_hist30_pool2'] = 'C_hist30_pool2'
+ARMS['C_satcap_pool2'] = ARMS['C_satcap'] + POOL2
+REF['C_satcap_pool2'] = 'C_satcap'
+BATCH_POOL2 = ['C_satcap_pool2', 'C_T20_pool2', 'augriv_T20_pool2', 'C_hist30_pool2', 'augriv_hist30_pool2',
+               'C_T05_pool2', 'augriv_T05_pool2']
+POOL2_OUT = REPO / 'results' / 'v3_rerun' / 'pool2_rivers_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -220,7 +238,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -231,8 +249,8 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata'):
-        OUT = MSAUG_OUT
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2'):
+        OUT = POOL2_OUT if args.batch == 'pool2' else MSAUG_OUT
         extra = ['model_v3/msaug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
         bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
@@ -260,7 +278,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

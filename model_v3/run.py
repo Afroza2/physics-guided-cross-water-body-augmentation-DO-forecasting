@@ -3232,11 +3232,16 @@ def parse_args():
                     help="extra inputs: causal trend / seasonal / synoptic components of DO/DOsat (msaug.causal_components)")
     ap.add_argument("--out-dir", dest="out_dir", default="",
                     help="write the result CSV, preds/ and gapstress/ here instead of results/v3_rerun")
+    ap.add_argument("--pool-dir", dest="pool_dir", default="",
+                    help="pretraining pool directory (repo-relative or absolute); default '' = data/pretrain_pool_v1")
     return ap.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.pool_dir:
+        POOL_DIR = REPO_ROOT / args.pool_dir  # absolute --pool-dir overrides REPO_ROOT in the join
+        NERRS_STATIONS_CSV = POOL_DIR / "raw" / "nerrs" / "noaa-nerrs" / "sampling_stations.csv"
     args.horizons_list = [int(h) for h in args.horizons.split(",")]
     D.HORIZONS = args.horizons_list
     D.N_HORIZONS = len(args.horizons_list)
