@@ -47,6 +47,7 @@ DATA_DIR = REPO_ROOT / "data" / "all_wq_v3"
 # SOURCE_LAKES/all_wq_v3 with the harmonized multi-source pool. Targets stay
 # on DATA_DIR/all_wq_v3 unchanged regardless of this flag.
 POOL_DIR = REPO_ROOT / "data" / "pretrain_pool_v1"
+BALANCE_TARGET = 0   # --balance-target: fixed per-cell window count for pool balancing; 0 = median of cells
 # OS-INDEPENDENCE (2026-08-24): edge-feature assets resolve repo-relative, not to
 # an absolute Mac path. The directed link matrix lives in model_v3/assets/ (copied
 # into the repo, portable to the lab PC). The GA flowpath/adjacency xlsx are
@@ -1601,7 +1602,7 @@ def balance_pool_windows(all_w, partition_map, seed, log_prefix="[pretrain-globa
     print(f"{log_prefix}pool balance -- per-cell window counts BEFORE: {counts_before}")
     if not counts_before:
         return
-    target = int(np.median(list(counts_before.values())))
+    target = BALANCE_TARGET or int(np.median(list(counts_before.values())))   # --balance-target (0 = median)
     rng_bal = np.random.RandomState(seed)
     for cell, ws in cells.items():
         sizes = [w["X"].shape[0] for w in ws]
@@ -3234,11 +3235,14 @@ def parse_args():
                     help="write the result CSV, preds/ and gapstress/ here instead of results/v3_rerun")
     ap.add_argument("--pool-dir", dest="pool_dir", default="",
                     help="pretraining pool directory (repo-relative or absolute); default '' = data/pretrain_pool_v1")
+    ap.add_argument("--balance-target", dest="balance_target", type=int, default=0,
+                    help="fixed per-cell window count for pool balancing; 0 = median of cells (default)")
     return ap.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    BALANCE_TARGET = args.balance_target
     if args.pool_dir:
         POOL_DIR = REPO_ROOT / args.pool_dir  # absolute --pool-dir overrides REPO_ROOT in the join
         NERRS_STATIONS_CSV = POOL_DIR / "raw" / "nerrs" / "noaa-nerrs" / "sampling_stations.csv"

@@ -117,6 +117,11 @@ REF['C_satcap_pool2'] = 'C_satcap'
 BATCH_POOL2 = ['C_satcap_pool2', 'C_T20_pool2', 'augriv_T20_pool2', 'C_hist30_pool2', 'augriv_hist30_pool2',
                'C_T05_pool2', 'augriv_T05_pool2']
 POOL2_OUT = REPO / 'results' / 'v3_rerun' / 'pool2_rivers_v1' / 'gpu'
+# option b: balance every cell to v1's median (2927 windows, 1-epoch check 2026-12-01) so only river cells change
+for a in list(BATCH_POOL2):
+    ARMS[a + '_bt'] = ARMS[a] + ' --balance-target 2927'
+    REF[a + '_bt'] = REF[a] + '_bt' if REF[a].endswith('_pool2') else REF[a]
+BATCH_POOL2 += [a + '_bt' for a in list(BATCH_POOL2)]
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
