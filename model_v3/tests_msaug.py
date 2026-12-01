@@ -140,6 +140,69 @@ def test_diel(diel_dir):
     return r
 
 
+def test_gap_fill():
+    for sid, df in REAL.items():
+        est = BODY[sid] == "estuary"
+        r0, r = A.observed_run(df, est), A.observed_run(df, est, max_gap=0)
+        assert (r0 is None) == (r is None), sid
+        if r0 is not None:
+            assert r0.reset_index(drop=True).equals(r.reset_index(drop=True)), sid
+    run = A.observed_run(REAL["nwis_02266200"], False, max_gap=3)
+    days = run["datetime"].dt.floor("D")
+    assert len(run) >= 730, len(run)
+    assert (days.diff().dt.days.iloc[1:] == 1).all(), "daily index not complete"
+    assert run.attrs["n_filled"] > 0 and run.attrs["max_gap"] == 3
+    obs = REAL["nwis_02266200"].dropna(subset=["do", "temp"])
+    obs_days = set(obs["datetime"].dt.floor("D"))
+    filled = ~days.isin(obs_days).to_numpy()
+    assert filled.sum() == run.attrs["n_filled"], (filled.sum(), run.attrs["n_filled"])
+    assert np.isfinite(run.loc[filled, ["do", "temp"]].to_numpy(float)).all()
+    longest = cur = 0
+    for f in filled:
+        cur = cur + 1 if f else 0
+        longest = max(longest, cur)
+    assert longest <= 3, longest
+    print(f"OK gap-fill: max_gap=0 identical on {len(REAL)} pool sites; nwis_02266200 max_gap=3 -> {len(run)} d, "
+          f"{run.attrs['n_filled']} filled, longest filled stretch {longest} d, complete daily index")
+
+
+def test_cells():
+    msgs = []
+    out, _ = A.make_synthetic_sites(REAL, PART, BODY, "temporal", copies=1, seed=1, max_gap=3,
+                                    cells={"river"}, log=msgs.append)
+    assert out and all(BODY[o["parent"]] == "river" for o in out), [(o["parent"], BODY[o["parent"]]) for o in out]
+    out0, _ = A.make_synthetic_sites(REAL, PART, BODY, "temporal", copies=1, seed=1, max_gap=3,
+                                     cells={"lake"}, log=msgs.append)
+    assert len(out0) == 0
+    assert any("cells=['lake']" in m for m in msgs)
+    print(f"OK cells: river-only -> {len(out)} synthetic sites, parents {sorted({o['parent'] for o in out})}; "
+          f"lake-only -> {len(out0)} (logged)")
+
+
+def test_cell_cap():
+    import types
+    import run as R
+    def win(lake, n):
+        w = {k: np.zeros((n, 2)) for k in R._CAT_KEYS}
+        w["lake_id"] = lake
+        return w
+    pm = {"r1": "A", "r2": "B", "s1": "A", "s2": "B"}
+    def build():
+        return [win("r1", 100), win("r2", 50)], [win("s1", 90), win("s1", 10), win("s2", 60)]
+    args = types.SimpleNamespace(msaug="temporal", msaug_decomp="mssa", msaug_share=0.0, msaug_cell_share=0.4, seed=7)
+    all_w, syn = build()
+    R._cap_msaug_windows(args, all_w, syn, "", pm)
+    added = all_w[2:]
+    for cell, n_real in (("A", 100), ("B", 50)):
+        n = sum(w["X"].shape[0] for w in added if pm[w["lake_id"]] == cell)
+        assert n <= int(0.4 / 0.6 * n_real), (cell, n)
+    args.msaug_cell_share = 0.0
+    all_w, syn = build()
+    R._cap_msaug_windows(args, all_w, syn, "", pm)
+    assert sum(w["X"].shape[0] for w in all_w[2:]) == 160 and len(all_w) == 5
+    print("OK cell cap: each cell's synthetic <= 0.4/0.6 x its real windows; share 0 leaves all 160 synthetic windows")
+
+
 if __name__ == "__main__":
     runs = eligible()
     print("eligible pool sites (observed DO+temp(+sal) run >= 730 d):", {s: len(r) for s, r in runs.items()})
@@ -147,5 +210,8 @@ if __name__ == "__main__":
     test_identity_and_coupling(runs)
     out, log = test_inputs_untouched_and_pool_only(runs)
     test_causal()
+    test_gap_fill()
+    test_cells()
+    test_cell_cap()
     r = test_diel(sys.argv[1] if len(sys.argv) > 1 else None)
     print("all msaug tests passed")

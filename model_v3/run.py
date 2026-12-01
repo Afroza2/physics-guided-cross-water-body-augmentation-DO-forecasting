@@ -1713,7 +1713,8 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, phorizons, poo
     synth, site_log = MS.make_synthetic_sites(
         real_pool_dfs, partition_map or {}, body, args.msaug, decomp=args.msaug_decomp, copies=args.msaug_copies,
         alpha_seasonal=lo_hi(args.msaug_alpha_seasonal), alpha_synoptic=lo_hi(args.msaug_alpha_synoptic),
-        dT=lo_hi(args.msaug_dt), seed=args.seed, log=lambda m: print(f"{log_prefix}{m.strip()}"))
+        dT=lo_hi(args.msaug_dt), seed=args.seed, log=lambda m: print(f"{log_prefix}{m.strip()}"),
+        max_gap=args.msaug_gap_fill, cells=set(filter(None, args.msaug_cells.split(","))) or None)
     partition_map = dict(partition_map or {})
     desc_df = desc_df.copy()
     new_w = []
@@ -1747,10 +1748,35 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, phorizons, poo
     return partition_map, desc_df, new_w
 
 
-def _cap_msaug_windows(args, all_w, synth_w, log_prefix):
+def _cap_msaug_windows(args, all_w, synth_w, log_prefix, partition_map=None):
     """Add synthetic windows on top of the (already balanced) real windows. --msaug-share s > 0 keeps at
     most s / (1 - s) x (balanced real windows) synthetic windows (uniform draw, local RandomState);
-    s = 0 adds all of them."""
+    s = 0 adds all of them. --msaug-cell-share c > 0 first caps, per balancing cell (partition_map of the
+    parent), the synthetic windows at c / (1 - c) x that cell's real windows; the global cap then applies."""
+    cshare = getattr(args, "msaug_cell_share", 0.0)
+    if cshare > 0 and synth_w:
+        pm = partition_map or {}
+        rng_c = np.random.RandomState(args.seed + 31337)
+        kept = []
+        for c in sorted({pm[w["lake_id"]] for w in synth_w}):
+            n_real_c = sum(w["X"].shape[0] for w in all_w if pm.get(w["lake_id"]) == c)
+            cap_c = int(cshare / (1.0 - cshare) * n_real_c)
+            ws = [w for w in synth_w if pm[w["lake_id"]] == c]
+            n_c = sum(w["X"].shape[0] for w in ws)
+            if n_c > cap_c:
+                keep = np.zeros(n_c, bool)
+                keep[rng_c.choice(n_c, size=cap_c, replace=False)] = True
+                off = 0
+                for w in ws:
+                    k = keep[off: off + w["X"].shape[0]]
+                    off += w["X"].shape[0]
+                    for key in _CAT_KEYS:
+                        if key in w:
+                            w[key] = w[key][k]
+            n_after = sum(w["X"].shape[0] for w in ws)
+            print(f"{log_prefix}[msaug] cell {c}: real {n_real_c}, synthetic {n_c} -> {n_after} (cell cap {cshare})")
+            kept += [w for w in ws if w["X"].shape[0] > 0]
+        synth_w = kept
     n_real = sum(w["X"].shape[0] for w in all_w)
     n_syn = sum(w["X"].shape[0] for w in synth_w)
     share = getattr(args, "msaug_share", 0.0)
@@ -1772,7 +1798,8 @@ def _cap_msaug_windows(args, all_w, synth_w, log_prefix):
     all_w.extend(synth_w)
     print(f"{log_prefix}[msaug] mode={args.msaug} decomp={args.msaug_decomp}: {len(synth_w)} synthetic sites, "
           f"{n_syn} synthetic windows added on top of {n_real} balanced real windows "
-          f"({100 * n_syn / max(n_real + n_syn, 1):.1f}% synthetic, cap {share})")
+          f"({100 * n_syn / max(n_real + n_syn, 1):.1f}% synthetic, cap {share}; gap-fill {getattr(args, 'msaug_gap_fill', 0)}, "
+          f"cells '{getattr(args, 'msaug_cells', '')}', cell-share {cshare})")
 
 
 def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-global] ",
@@ -1891,7 +1918,7 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
         balance_pool_windows(all_w, partition_map or {}, args.seed, log_prefix,
                               mode=getattr(args, "balance", "median"))
     if msaug_on:
-        _cap_msaug_windows(args, all_w, msaug_w, log_prefix)
+        _cap_msaug_windows(args, all_w, msaug_w, log_prefix, partition_map)
 
     # --raf: attach the retrieved cross-site context to each pooled site's
     # windows (after balancing, so SMOTE rows get their own retrieval).
@@ -3189,6 +3216,13 @@ def parse_args():
                     help="synthetic copies per eligible site (temporal) / per partition (spatial)")
     ap.add_argument("--msaug-share", dest="msaug_share", type=float, default=0.0,
                     help="cap on synthetic share of pool windows, e.g. 0.4; 0 = no cap")
+    ap.add_argument("--msaug-gap-fill", dest="msaug_gap_fill", type=int, default=0,
+                    help="max consecutive missing days filled (linear) inside a donor run; 0 = none")
+    ap.add_argument("--msaug-cells", dest="msaug_cells", default="",
+                    help="comma list of body types eligible as donors, e.g. river,reservoir; empty = all")
+    ap.add_argument("--msaug-cell-share", dest="msaug_cell_share", type=float, default=0.0,
+                    help="per-cell cap: synthetic <= this share of EACH balancing cell's real windows "
+                         "(e.g. 0.4); 0 = off (global --msaug-share only)")
     ap.add_argument("--msaug-alpha-seasonal", dest="msaug_alpha_seasonal", default="0.7,1.3")
     ap.add_argument("--msaug-alpha-synoptic", dest="msaug_alpha_synoptic", default="0.5,1.5")
     ap.add_argument("--msaug-dt", dest="msaug_dt", default="-2,2", help="coupled temperature shift range, degC")
@@ -3226,6 +3260,8 @@ if __name__ == "__main__":
         raise SystemExit("--msaug needs --pretrain-pool (it augments pool sites only)")
     if not 0.0 <= args.msaug_share < 1.0:
         raise SystemExit("--msaug-share must be in [0, 1)")
+    if not 0.0 <= args.msaug_cell_share < 1.0:
+        raise SystemExit("--msaug-cell-share must be in [0, 1)")
     for _kv in filter(None, (s.strip() for s in args.target_start.split(","))):
         _k, _, _v = _kv.partition("=")
         try:

@@ -12,6 +12,11 @@ Seeds. Only OBSERVED daily values seed a synthetic series: each site contributes
 consecutive days on which DO, temperature (and salinity at estuaries) are all observed in the harmonized
 daily file (data/pretrain_pool_v1/harmonized/<site>.csv, daily means of raw readings, no interpolation).
 A run must be >= MIN_RUN days (two annual cycles) to be decomposed.
+  --msaug-gap-fill G (max_gap, default 0 = off): a run may contain up to G consecutive MISSING days; the
+            run is returned on a complete daily index and the gap days of DO / temp (/ salinity) are filled
+            by linear interpolation in time (other channels stay NaN there). run.attrs["n_filled"] counts them.
+  --msaug-cells (cells, default None = all): only sites whose body_type is in the set are eligible as
+            donors (temporal parents AND spatial donors).
 
 Decomposition (--msaug-decomp):
   mssa      Multichannel SSA as in Hu et al. 2026 (Water Research 295:125593, Sec. 2.2): per-site
@@ -82,13 +87,42 @@ def thermal_class(ts90):
 
 
 # ------------------------------------------------------------------ seeds
-def observed_run(df, estuary):
+def _observed_run_gaps(d, need, max_gap):
+    """observed_run with max_gap > 0: longest span of observed days whose consecutive observed days are
+    at most max_gap + 1 days apart; complete daily index, `need` columns linearly interpolated."""
+    ok = d[need].notna().all(axis=1).to_numpy()
+    if not ok.any():
+        return None
+    o = d[ok].copy()
+    o["datetime"] = o["datetime"].dt.floor("D")
+    o = o.drop_duplicates("datetime").reset_index(drop=True)
+    gap = o["datetime"].diff().dt.days.to_numpy()
+    brk = np.r_[0, np.flatnonzero(gap[1:] > max_gap + 1) + 1, len(o)]
+    best = max(range(len(brk) - 1),
+               key=lambda b: (o["datetime"].iloc[brk[b + 1] - 1] - o["datetime"].iloc[brk[b]]).days)
+    seg = o.iloc[brk[best]: brk[best + 1]]
+    full = pd.date_range(seg["datetime"].iloc[0], seg["datetime"].iloc[-1], freq="D")
+    seg = seg.set_index("datetime").reindex(full)
+    filled = seg[need[0]].isna()
+    seg[need] = seg[need].interpolate(method="linear")
+    seg.index.name = "datetime"
+    run = seg.reset_index()
+    run.attrs["n_filled"] = int(filled.sum())
+    run.attrs["max_gap"] = int(max_gap)
+    return run
+
+
+def observed_run(df, estuary, max_gap=0):
     """Longest run of consecutive days with observed DO, temp (and salinity at estuaries).
-    df: harmonized daily frame with a 'datetime' column. Returns the run's rows (copy) or None."""
+    df: harmonized daily frame with a 'datetime' column. Returns the run's rows (copy) or None.
+    max_gap > 0: up to max_gap consecutive missing days are tolerated and linearly filled (see docstring);
+    max_gap = 0 is the original behaviour."""
     d = df.sort_values("datetime").reset_index(drop=True)
     need = ["do", "temp"] + (["salinity"] if estuary else [])
     if any(c not in d.columns for c in need):
         return None
+    if max_gap > 0:
+        return _observed_run_gaps(d, need, max_gap)
     ok = d[need].notna().all(axis=1).to_numpy()
     day = d["datetime"].dt.floor("D")
     consec = np.r_[False, (day.diff().dt.days == 1).to_numpy()[1:]]
@@ -99,7 +133,10 @@ def observed_run(df, estuary):
             best, best_end = cur, i
     if best == 0:
         return None
-    return d.iloc[best_end - best + 1: best_end + 1].reset_index(drop=True)
+    run = d.iloc[best_end - best + 1: best_end + 1].reset_index(drop=True)
+    run.attrs["n_filled"] = 0
+    run.attrs["max_gap"] = 0
+    return run
 
 
 def ratio(run, estuary):
@@ -295,20 +332,27 @@ def _uniform(rng, lohi):
 
 def make_synthetic_sites(real_dfs, partition_map, body_types, mode, decomp="mssa", copies=2,
                          alpha_seasonal=(0.7, 1.3), alpha_synoptic=(0.5, 1.5), dT=(-2.0, 2.0),
-                         seed=0, log=print):
+                         seed=0, log=print, max_gap=0, cells=None):
     """real_dfs: dict pool site_id -> harmonized daily frame (as loaded by data.load_pool_site_v3).
     mode: 'temporal', 'spatial' or 'both'. Returns (list of dicts with keys site_id, df, parent,
-    partition, descriptors, kind), log rows). Input frames are not modified."""
+    partition, descriptors, kind), log rows). Input frames are not modified.
+    max_gap: missing days tolerated and linearly filled inside a donor run (0 = none).
+    cells: optional iterable of body_type strings; only those sites are eligible donors."""
     rng = np.random.default_rng(seed + 104729)
     runs, rat, doys = {}, {}, {}
+    cells = None if not cells else {str(c).lower() for c in cells}
     for sid, df in real_dfs.items():
         est = str(body_types.get(sid, "")).lower() == "estuary"
-        run = observed_run(df, est)
+        if cells is not None and str(body_types.get(sid, "")).lower() not in cells:
+            continue
+        run = observed_run(df, est, max_gap=max_gap)
         if run is None or len(run) < MIN_RUN:
             continue
         runs[sid] = run
         rat[sid] = ratio(run, est)
         doys[sid] = run["datetime"].dt.dayofyear.to_numpy()
+    if cells is not None:
+        log(f"  [msaug] cells={sorted(cells)}: eligible sites {sorted(runs)} ({len(runs)})")
     rows, out = [], []
     by_part = {}
     for sid in runs:
@@ -326,8 +370,9 @@ def make_synthetic_sites(real_dfs, partition_map, body_types, mode, decomp="mssa
         ent = {g: multiscale_entropy(c[g]) for g in GROUPS}
         rows.append(dict(site_id=sid, partition=partition_map.get(sid), run_days=len(runs[sid]),
                          run_start=runs[sid]["datetime"].iloc[0].date(), run_end=runs[sid]["datetime"].iloc[-1].date(),
+                         n_filled=runs[sid].attrs.get("n_filled", 0), max_gap=max_gap,
                          **{f"sd_{g}": float(np.std(c[g])) for g in GROUPS}, **{f"mste_{g}": ent[g] for g in GROUPS}))
-        log(f"  [msaug] {sid}: run {len(runs[sid])} d, MSTE-like " + ", ".join(f"{g}={ent[g]:.3f}" for g in GROUPS))
+        log(f"  [msaug] {sid}: run {len(runs[sid])} d, {runs[sid].attrs.get('n_filled', 0)} filled (gap<={max_gap}), MSTE-like " + ", ".join(f"{g}={ent[g]:.3f}" for g in GROUPS))
 
     def finish(sid, parent, kind, run, r_new, T_new, est):
         S = run["salinity"].to_numpy(float) if est else 0.0
