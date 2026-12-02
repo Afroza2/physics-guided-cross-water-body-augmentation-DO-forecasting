@@ -27,7 +27,8 @@ REPO = Path(__file__).resolve().parents[1]
 DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C_satcap, C_T*, C_T*_no_transfer (2026-11-10)
         REPO / 'results/lab_pc_2026-11-20/gpu',                               # C_satcap_lst, C_zero_shot, C_hist30/90
         REPO / 'results/v3_rerun/msaug_v1/gpu',                               # augmentation / input arms, coldstart, lowdata
-        REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu']                     # spatial ablation on C_satcap
+        REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu',                     # spatial ablation on C_satcap
+        REPO / 'results/v3_rerun/pool2_rivers_v1/gpu']                        # pool v2 (12 USGS rivers added), 2026-12-01
 OUT_MD = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
 OUT_CSV = REPO / 'results/v3_rerun/RESULTS_TABLES_long.csv'
 OUT_ST = REPO / 'results/v3_rerun/RESULTS_TABLES_by_station.csv'
@@ -57,6 +58,12 @@ TABLES = [
       ('aug_temporal_T05', 'C_T05'), ('aug_temporal_T20', 'C_T20')]),
     ('Table F. Spatial module on the reference model', '',
      [(f'C_spatial_{m}', 'C_satcap') for m in ('gated', 'flow', 'phys', 'hybridgraph')]),
+    ('Table H1. Pool v2 (river-extended) vs pool v1, no augmentation',
+     'Same regime, pool v1 vs pool v2. (a) = cells balanced to the v2 median (8,265 windows); _bt (b) = fixed 2,927 (v1 median), only river cells change.',
+     [(f'{a}{s}', a) for s in ('_pool2', '_pool2_bt') for a in ('C_satcap', 'C_T20', 'C_T05', 'C_hist30')]),
+    ('Table H2. River-only temporal augmentation on pool v2',
+     'Each arm vs the same regime on the same pool without augmentation (gap fill <= 3 d, donors = river cells only).',
+     [(f'augriv_{r}{s}', f'C_{r}{s}') for s in ('_pool2', '_pool2_bt') for r in ('T20', 'T05', 'hist30')]),
 ]
 
 
