@@ -1711,7 +1711,17 @@ def _add_msaug_sites(args, real_pool_dfs, partition_map, desc_df, phorizons, poo
     import msaug as MS
     lo_hi = lambda s: tuple(float(v) for v in s.split(","))
     body = {s: (str(desc_df.loc[s, "body_type"]) if s in desc_df.index else "") for s in real_pool_dfs}
-    synth, site_log = MS.make_synthetic_sites(
+    if args.msaug_decomp == "har":
+        # --msaug-decomp har (model_v3/haraug.py): hierarchical anomaly-AR synthetic copies, temporal mode only
+        if args.msaug != "temporal":
+            raise SystemExit("--msaug-decomp har supports --msaug temporal only")
+        import haraug as HA
+        synth, site_log = HA.make_synthetic_sites(
+            real_pool_dfs, partition_map or {}, body, copies=args.msaug_copies, seed=args.seed,
+            log=lambda m: print(f"{log_prefix}{m.strip()}"),
+            cells=set(filter(None, args.msaug_cells.split(","))) or None)
+    else:
+      synth, site_log = MS.make_synthetic_sites(
         real_pool_dfs, partition_map or {}, body, args.msaug, decomp=args.msaug_decomp, copies=args.msaug_copies,
         alpha_seasonal=lo_hi(args.msaug_alpha_seasonal), alpha_synoptic=lo_hi(args.msaug_alpha_synoptic),
         dT=lo_hi(args.msaug_dt), seed=args.seed, log=lambda m: print(f"{log_prefix}{m.strip()}"),
@@ -2344,6 +2354,122 @@ def _pretrain_group(dd, lakes, args, desc_df, cond_stats, log_prefix="[pretrain-
 # ---------------------------------------------------------------------
 # Phase 2: fine-tune per target
 # ---------------------------------------------------------------------
+_TA_CACHE = {}   # --target-aug: pool cell fits, computed once per run
+
+
+def _target_aug_cell_fits(desc_df, log_prefix):
+    """HAR-aug cell fits (haraug.fit_cells) from every pool site's harmonized file under POOL_DIR; cached."""
+    key = str(POOL_DIR)
+    if key not in _TA_CACHE:
+        import haraug as HA
+        ids, pmap = D.load_pool_roster(POOL_DIR)
+        site_z, cell_of = {}, {}
+        for sid in ids:
+            df = D.load_pool_site_v3(POOL_DIR, sid)
+            if df is None:
+                continue
+            bt = str(desc_df.loc[sid, "body_type"]).lower() if sid in desc_df.index else ""
+            a = HA.anomaly(df, bt == "estuary")
+            if a is not None:
+                site_z[sid], cell_of[sid] = a["z"], pmap.get(sid, "unknown")
+        _TA_CACHE[key] = HA.fit_cells(site_z, cell_of, log=lambda m: print(f"{log_prefix}{m.strip()}"))
+    return _TA_CACHE[key]
+
+
+def _target_aug_fit(name, df, station_col, args, desc_df, dd):
+    """--target-aug step 1: per-station HAR parameters from TRAIN rows only (datetime < the --sat-cap cut), on the df
+    AFTER --target-keep / --target-history-days / --zero-shot. Returns dict(cut, fits, skeys, tp, body, cells)."""
+    import haraug as HA
+    pre = f"  [target-aug {name}] "
+    cut = df["datetime"].max() - pd.Timedelta(days=args.test_days + D.LOOKBACK + max(args.horizons_list))
+    fits = _target_aug_cell_fits(desc_df, pre)
+    skeys = df[station_col].astype(str) if station_col else pd.Series("SITE0", index=df.index)
+    stations = sorted(skeys.unique())
+    body = resolve_body_type(name, stations, desc_df)
+    if body is None and (Path(dd) / "site_descriptors_v3.csv").exists():
+        body = resolve_body_type(name, stations, D.load_site_descriptors(Path(dd) / "site_descriptors_v3.csv"))
+    tp = {}
+    for st in stations:
+        rows = df[(skeys == st).to_numpy() & (df["datetime"] < cut).to_numpy()]
+        tp[st] = HA.target_params(rows, body == "estuary", fits, body_type=body,
+                                  log=lambda m: print(f"{pre}{m.strip()}"), label=f"{name}/{st}")
+    return dict(cut=cut, fits=fits, skeys=skeys, tp=tp, body=body)
+
+
+def _target_aug_windows(name, df, station_col, ta, args, clim_frac, phys_params, sG, sy_do, sy_chla, edge_dim,
+                        real_dates, train_idx, stations):
+    """--target-aug step 2: K synthetic copies of the target frame (DO on days < cut replaced by re-dressed HAR
+    simulations, NaN on later days; dates / temperature / other channels unchanged), windowed with the same code as the
+    real frame, scaled with the REAL scalers, restricted to windows anchored on or before the last real train window.
+    Returns (tuple of tensors like to_tensors, n windows)."""
+    import haraug as HA
+    rng = np.random.default_rng(args.seed + 86028121)
+    last_tr = real_dates.values[train_idx[-1]]
+    cutoff = (real_dates.max() - pd.Timedelta(days=args.test_days)).to_datetime64()
+    parts = []
+    for k in range(args.target_aug):
+        do = np.full(len(df), np.nan)
+        for st, tp in ta["tp"].items():
+            if tp is None:
+                continue
+            m = (ta["skeys"] == st).to_numpy()
+            do[m] = HA.synth_target_do(df[m], tp, ta["fits"], ta["cut"], rng)
+        dfc = df.copy()
+        dfc["do"] = do
+        panel_c = D.build_station_panel_v3(dfc, station_col, train_frac=clim_frac, impute=args.impute)
+        if args.missing == "ffill":
+            panel_c = D.panel_to_ffill_compat(panel_c)
+        w_c = D.make_windows_v3(panel_c, D.LOOKBACK, args.horizons_list, window_mode=args.window,
+                                target_mode=getattr(args, 'target_mode', 'point'), phys_params=phys_params)
+        if w_c is None:
+            continue
+        assert w_c["stations"] == stations, (w_c["stations"], stations)
+        n_keep = int(np.searchsorted(pd.DatetimeIndex(w_c["dates"]).values, last_tr, side="right"))
+        if n_keep == 0:
+            continue
+        embargo_targets(w_c, args.horizons_list, n_keep, cutoff)   # same rule as apply_test_period
+        sl = slice(0, n_keep)
+        Xf = np.nan_to_num(w_c["X"][sl], nan=0.0)
+        Xs = sG.transform(Xf.reshape(-1, Xf.shape[-1])).reshape(Xf.shape).astype(np.float32)
+        y_do = w_c["y_do"][sl]
+        if args.do_target == "absolute":
+            y_log = np.log1p(np.clip(y_do, 0, None))
+            y_do_s = sy_do.transform(y_log.reshape(-1, 1)).reshape(y_log.shape).astype(np.float32)
+            do_base = np.zeros_like(y_do, dtype=np.float32)
+        else:
+            do_base = compute_do_saturation_baseline(
+                args.do_target, torch.from_numpy(w_c["seasonal_temp_at_horizon"][sl]).float(),
+                torch.from_numpy(w_c["median_salinity_at_horizon"][sl]).float(),
+                torch.from_numpy(w_c["seasonal_departure_climatology"][sl]).float()).numpy().astype(np.float32)
+            y_an = y_do - do_base
+            y_do_s = sy_do.transform(y_an.reshape(-1, 1)).reshape(y_an.shape).astype(np.float32)
+        y_chla = w_c["y_chla"][sl]
+        if args.chla_target == "absolute":
+            yc_log = np.log1p(np.clip(y_chla, 0, None))
+            y_chla_s = sy_chla.transform(yc_log.reshape(-1, 1)).reshape(yc_log.shape).astype(np.float32)
+            chla_base = np.zeros_like(y_chla, dtype=np.float32)
+        else:
+            chla_base = compute_chla_baseline(
+                args.chla_target, torch.from_numpy(w_c["seasonal_chla_at_horizon"][sl]).float(),
+                torch.from_numpy(w_c["seasonal_tn_at_horizon"][sl]).float(),
+                torch.from_numpy(w_c["seasonal_tp_at_horizon"][sl]).float(),
+                torch.from_numpy(w_c["seasonal_temp_at_horizon"][sl]).float(), phys_params,
+                harmonic_chla_baseline=torch.from_numpy(w_c["harmonic_chla_baseline"][sl]).float(),
+                monod_site_scale=torch.from_numpy(w_c["monod_site_scale"][sl]).float()).numpy().astype(np.float32)
+            yc_an = y_chla - chla_base
+            y_chla_s = sy_chla.transform(yc_an.reshape(-1, 1)).reshape(yc_an.shape).astype(np.float32)
+        packed = {key: w_c[key][sl] for key in ("M", "dt", "clim", "day_sin", "day_cos", "station_mask", "m_do", "m_chla",
+                                                  "phys_T", "phys_TN", "phys_TP", "phys_S", "m_T", "m_TN", "m_TP",
+                                                  "do_last_obs", "do_last_mask")}
+        packed.update({"X": Xs, "y_do_log_s": y_do_s, "y_chla_log_s": y_chla_s,
+                       "do_saturation_baseline": do_base, "chla_baseline": chla_base})
+        parts.append(to_tensors(packed, edge_dim))
+    if not parts:
+        return None, 0
+    cat = tuple(torch.cat([p_[i] for p_ in parts], 0) for i in range(len(parts[0])))
+    return cat, int(cat[0].shape[0])
+
+
 def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohio_drain_stats=None,
                            bucket_lib=None, morph_stats=None):
     rows = []
@@ -2401,6 +2527,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
             globals()["SAT_CAP"] = max(1.0, float(np.quantile(ratio, SAT_CAP_Q))) if len(ratio) else 1.0
             print(f"  [finetune] {name}: --sat-cap {SAT_CAP_Q}: DOsat bound x{SAT_CAP:.3f} "
                   f"(from {len(ratio)} train days; {100 * (ratio > 1).mean():.1f}% above DOsat)")
+        ta = None
+        if args.target_aug > 0:
+            # --target-aug (haraug.py): parameters from train rows (< the --sat-cap cut) of the df as it stands now,
+            # i.e. after --target-keep / --target-history-days, so hidden DO never reaches the fit
+            ta = _target_aug_fit(name, df, station_col, args, desc_df, dd)
         if DIEL_ON or COMP_ON:
             # after --target-keep / --zero-shot / history, so hidden DO never reaches these channels
             tr_end = None
@@ -2823,6 +2954,22 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
 
         train_tensors = sub(train_idx)
         cond_train = cond_t_full[train_idx] if cond_t_full is not None else None
+        if ta is not None:
+            # --target-aug: synthetic copies join the TRAINING windows only, after every scaler was fit on real data
+            ta_t, ta_n = _target_aug_windows(name, df, station_col, ta, args, clim_frac, phys_params, sG, sy_do, sy_chla,
+                                             edge_dim, pd.DatetimeIndex(w["dates"]), train_idx, stations)
+            if ta_n > 0:
+                train_tensors = tuple(torch.cat([a_, b_], 0) for a_, b_ in zip(train_tensors, ta_t))
+                if cond_train is not None:
+                    cond_train = torch.cat([cond_train, cond_t_full[:1].expand(ta_n, -1, -1)], 0)
+            _ps = [(st, t_) for st, t_ in ta["tp"].items() if t_ is not None]
+            _wtxt = ", ".join(f"{st}:w={t_['sp']['w']:.3f}/{t_['sp']['mode']}" for st, t_ in _ps[:6]) + \
+                (f", ... ({len(_ps)} stations, w min/median/max "
+                 f"{min(t_['sp']['w'] for _, t_ in _ps):.3f}/{np.median([t_['sp']['w'] for _, t_ in _ps]):.3f}/"
+                 f"{max(t_['sp']['w'] for _, t_ in _ps):.3f})" if len(_ps) > 6 else "")
+            print(f"  [finetune] {name}: --target-aug K={args.target_aug}: {ta_n} synthetic train windows, "
+                  f"{len(train_idx)} real train windows, cell(s) {sorted({t_['cell'] for _, t_ in _ps})}, "
+                  f"p={sorted({t_['p'] for _, t_ in _ps})}, body_type={ta['body']}, w: {_wtxt or 'no station augmented'}")
         val_tensors = sub(val_idx) if len(val_idx) > 0 else None
         cond_val = cond_t_full[val_idx] if (cond_t_full is not None and len(val_idx) > 0) else None
         train_raf = raf_ctx_full[train_idx] if raf_ctx_full is not None else None
@@ -3212,7 +3359,7 @@ def parse_args():
                     help="fine-tune each target on only its last N days before the test cut (needs --test-days)")
     ap.add_argument("--msaug", choices=["off", "temporal", "spatial", "both"], default="off",
                     help="Step 2 augmentation of pretraining-pool sites (model_v3/msaug.py); needs --pretrain-pool")
-    ap.add_argument("--msaug-decomp", dest="msaug_decomp", choices=["mssa", "harmonic"], default="mssa")
+    ap.add_argument("--msaug-decomp", dest="msaug_decomp", choices=["mssa", "harmonic", "har"], default="mssa")
     ap.add_argument("--msaug-copies", dest="msaug_copies", type=int, default=2,
                     help="synthetic copies per eligible site (temporal) / per partition (spatial)")
     ap.add_argument("--msaug-share", dest="msaug_share", type=float, default=0.0,
@@ -3227,6 +3374,9 @@ def parse_args():
     ap.add_argument("--msaug-alpha-seasonal", dest="msaug_alpha_seasonal", default="0.7,1.3")
     ap.add_argument("--msaug-alpha-synoptic", dest="msaug_alpha_synoptic", default="0.5,1.5")
     ap.add_argument("--msaug-dt", dest="msaug_dt", default="-2,2", help="coupled temperature shift range, degC")
+    ap.add_argument("--target-aug", dest="target_aug", type=int, default=0,
+                    help="HAR-aug on the TARGET (model_v3/haraug.py): K synthetic copies of the target's train-period DO "
+                         "added to the fine-tune training windows only; 0 = off. Needs --pretrain-pool and --test-days")
     ap.add_argument("--diel-features", dest="diel_features", action="store_true", default=False,
                     help="extra inputs: LST-day DO/temp max, min, range (data/diel_features_v1)")
     ap.add_argument("--components-input", dest="components_input", action="store_true", default=False,
@@ -3267,6 +3417,21 @@ if __name__ == "__main__":
         print(f"Input channels: {D.N_DYN} ({', '.join(D.DYN_COLS)})")
     if args.msaug != "off" and not args.pretrain_pool:
         raise SystemExit("--msaug needs --pretrain-pool (it augments pool sites only)")
+    if args.msaug_decomp == "har" and args.msaug not in ("off", "temporal"):
+        raise SystemExit("--msaug-decomp har supports --msaug temporal only (not spatial / both)")
+    if args.target_aug < 0:
+        raise SystemExit("--target-aug must be >= 0")
+    if args.target_aug > 0:
+        if not args.pretrain_pool:
+            raise SystemExit("--target-aug needs --pretrain-pool (cell fits come from the pool sites)")
+        if args.zero_shot:
+            raise SystemExit("--target-aug cannot be combined with --zero-shot (no target train data)")
+        if args.test_days <= 0:
+            raise SystemExit("--target-aug needs --test-days")
+        if args.split_ratio or DIEL_ON or COMP_ON or getattr(args, "raf", "off") != "off" or args.spatial == "hybridgraph" \
+                or args.impute == "retrieval" or args.cond == "partition":
+            raise SystemExit("--target-aug is not implemented with --split-ratio, --diel-features, --components-input, "
+                             "--raf, --spatial hybridgraph, --impute retrieval or --cond partition")
     if not 0.0 <= args.msaug_share < 1.0:
         raise SystemExit("--msaug-share must be in [0, 1)")
     if not 0.0 <= args.msaug_cell_share < 1.0:

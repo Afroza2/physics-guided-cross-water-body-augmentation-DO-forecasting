@@ -122,6 +122,18 @@ for a in list(BATCH_POOL2):
     ARMS[a + '_bt'] = ARMS[a] + ' --balance-target 2927'
     REF[a + '_bt'] = REF[a] + '_bt' if REF[a].endswith('_pool2') else REF[a]
 BATCH_POOL2 += [a + '_bt' for a in list(BATCH_POOL2)]
+# 2026-12-02 HAR-aug (project-memory/2026-12-02_haraug_design.md): hierarchical anomaly-AR augmentation of the pool
+# (HAR), of the target's train period (TA), and both, on pool v2, each vs the same regime without augmentation.
+# Option (a) balancing (no --balance-target), matching the C_*_pool2 reference rows.
+HAR = ' --msaug temporal --msaug-share 0.4 --msaug-decomp har --msaug-copies 2'
+TA = ' --target-aug 2'
+BATCH_HAR = []
+for r in ('T05', 'T20', 'hist30', 'satcap'):
+    for tag, extra in (('har', HAR), ('ta', TA), ('harta', HAR + TA)):
+        ARMS[f'{tag}_{r}_pool2'] = ARMS[f'C_{r}'] + POOL2 + extra
+        REF[f'{tag}_{r}_pool2'] = f'C_{r}_pool2'
+        BATCH_HAR.append(f'{tag}_{r}_pool2')
+HAR_OUT = REPO / 'results' / 'v3_rerun' / 'haraug_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -243,7 +255,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -254,9 +266,9 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2'):
-        OUT = POOL2_OUT if args.batch == 'pool2' else MSAUG_OUT
-        extra = ['model_v3/msaug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har'):
+        OUT = POOL2_OUT if args.batch == 'pool2' else HAR_OUT if args.batch == 'har' else MSAUG_OUT
+        extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
         bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
         if bad:
@@ -283,7 +295,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:
