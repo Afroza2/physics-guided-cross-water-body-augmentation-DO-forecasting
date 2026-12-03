@@ -1,0 +1,43 @@
+site_id,mean_depth_m,max_depth_m,area_ha,elevation_m,lat,lon,missing_flag,source_url,fetch_date
+GA_2203603,,,626.7775800000001,258.18998400000004,33.68388889,-84.4152778,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203655,,,5827.477500000001,228.12451200000004,33.67891667,-84.35813889,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203700,,,2745.3894,235.147104,33.68902778,-84.3301111,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203831,,,1077.43584,240.47196000000002,33.70569444,-84.2921944,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203863,,,2235.1613700000003,226.792536,33.69319444,-84.25388889,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203873,,,2064.22203,237.506256,33.70941667,-84.2391667,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203900,,,25640.901,218.76105600000002,33.66577778,-84.224,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203950,,,3418.7868000000003,257.49504,33.7632222,-84.2203611,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2203960,,,8443.367400000001,228.374448,33.69666667,-84.1986111,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2204037,,,4169.883900000001,219.85833600000004,33.66819444,-84.1511667,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2207135,,,569.7978,265.557,33.83041667,-84.1393333,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2207160,,,7355.5716,223.156272,33.77327778,-84.0771667,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336120,,,9013.1652,245.95836000000003,33.83155556,-84.3427778,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336152,,,1455.5743800000002,284.158944,33.81044444,-84.2479722,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_23362095,,,,,,,1,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336240,,,7148.372400000001,247.44578400000003,33.8030833,-84.3406944,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336300,,,22481.1132,232.906824,33.82030556,-84.40763889,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336313,,,701.88729,230.49280800000003,33.82163889,-84.43863889,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336340,,,4610.1822,255.26085600000002,33.89775,-84.34525,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336360,,,6889.373400000001,246.98858400000003,33.86916667,-84.37888889,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336410,,,9764.262300000002,229.736904,33.8382222,-84.4392778,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336526,,,3470.5866000000005,231.29138400000002,33.7944722,-84.4741944,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2336728,,,8780.0661,224.24440800000002,33.74352778,-84.5681667,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+GA_2337170,,,533537.9400000001,219.007944,33.65666667,-84.6736111,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3098600,,,253301.02200000003,251.00584800000001,41.10527778,-80.6655556,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3099500,,,277905.927,242.79453600000002,41.03672598,-80.5361815,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3145483,,,20253.721800000003,274.765008,40.06888889,-82.5516667,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3219500,,,146852.43300000002,270.071088,40.4195042,-83.1971372,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3220510,,,253560.02100000004,,40.15311775,-83.1263,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3228039,,,439262.30400000006,,39.8397222,-83.0094444,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_3230427,,,3159.7878,270.70812,39.94444444,-83.1761111,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4183500,,,551408.871,210.25104,41.19893889,-84.7444033,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4188496,,,13208.949,239.231424,40.9792203,-83.6532653,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4193500,,,1639463.6700000002,181.43220000000002,41.5000526,-83.7127145,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4199000,,,96088.62900000002,174.531528,41.3008852,-82.6082326,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4199500,,,67857.73800000001,181.206648,41.38199,-82.3168273,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4208000,,,183112.293,177.594768,41.39533087,-81.6298478,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Ohio_4212100,,,177414.315,181.511448,41.7189339,-81.2278789,0,https://waterservices.usgs.gov/nwis/site/?format=rdb&sites=<GA24+Ohio14>&siteOutput=expanded,2026-09-08
+Tolo_TM3,,,,,22.447500,114.202778,1,local:data/all_wq_v3/tolo_station_coords_v3.csv (no depth column present),2026-09-08
+Tolo_TM6,,,,,22.443889,114.241667,1,local:data/all_wq_v3/tolo_station_coords_v3.csv (no depth column present),2026-09-08
+Tolo_TM8,,,,,22.473333,114.300000,1,local:data/all_wq_v3/tolo_station_coords_v3.csv (no depth column present),2026-09-08
+ME,12.8,25.3,3961.2,259,43.099,-89.405,0,https://lter.limnology.wisc.edu/core-study-lakes/,2026-09-09

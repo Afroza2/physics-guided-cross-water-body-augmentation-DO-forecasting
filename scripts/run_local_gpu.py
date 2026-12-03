@@ -9,6 +9,9 @@ first; every other arm is compared only against the control from this same GPU.
     python scripts/run_local_gpu.py --batch 2026-11-20 --jobs 3   # lab PC: LST + cold-start, outputs to results/lab_pc_2026-11-20/gpu
     python scripts/run_local_gpu.py --batch lowdata --jobs 3   # aug_temporal at target-keep 0.05 / 0.2, vs C_T05 / C_T20
     python scripts/run_local_gpu.py --batch spatial --jobs 3   # spatial gated/flow/phys/hybridgraph on C_satcap
+    python scripts/run_local_gpu.py --batch har --jobs 3       # HAR-aug / target-aug on pool v2, vs the *_pool2 arms
+    python scripts/run_local_gpu.py --batch loto --jobs 3      # leave-one-type-out pools (no lake / no river), vs *_pool2
+    python scripts/run_local_gpu.py --batch cahaba --jobs 3    # Cahaba daily panel v2, all 6 five-station sets
 
 Re-running skips finished (arm, seed) pairs. Outputs: results/v3_rerun/local_gpu/.
 """
@@ -134,6 +137,42 @@ for r in ('T05', 'T20', 'hist30', 'satcap'):
         REF[f'{tag}_{r}_pool2'] = f'C_{r}_pool2'
         BATCH_HAR.append(f'{tag}_{r}_pool2')
 HAR_OUT = REPO / 'results' / 'v3_rerun' / 'haraug_v1' / 'gpu'
+# 2026-12-03 leave-one-type-out (LOTO): pretrain without a water-body type, test a target of that type
+# (plan: the project plan, Step 2). Pools built by data_build/build_pool_loto.py.
+NOLAKE = ' --pool-dir data/pretrain_pool_v2_nolake'    # lakes + FCR reservoir removed (Mendota is the held-out type)
+NORIVER = ' --pool-dir data/pretrain_pool_v2_noriver'  # all 16 rivers removed (GA and Ohio are the held-out type)
+BATCH_LOTO = []
+for tag, pool in (('nolake', NOLAKE), ('noriver', NORIVER)):
+    ARMS[f'C_satcap_{tag}'] = ARMS['C_satcap'] + pool
+    ARMS[f'C_T20_{tag}'] = ARMS['C_T20'] + pool
+    ARMS[f'ta_T20_{tag}'] = ARMS['C_T20'] + pool + TA      # target augmentation only (C_T20 base + TA)
+    REF[f'C_satcap_{tag}'] = 'C_satcap_pool2'
+    REF[f'C_T20_{tag}'] = 'C_T20_pool2'
+    REF[f'ta_T20_{tag}'] = f'C_T20_{tag}'   # ta vs C within the same LOTO pool
+    BATCH_LOTO += [f'{r}_{tag}' for r in ('C_satcap', 'C_T20', 'ta_T20')]
+LOTO_OUT = REPO / 'results' / 'v3_rerun' / 'loto_v1' / 'gpu'
+# 2026-12-03 Cahaba daily panel v2 (data/cahaba_v2: 4 USGS daily-value stations + Helena + West Blocton from instantaneous
+# values). FSGCN uses "five stations on the Cahaba River" without naming them; the 6 main-stem stations with hourly DO give
+# C(6,5) = 6 sets. Set A = Trussville, Whites Chapel, Hoover, Helena, West Blocton (most likely), others set1..set5.
+CAHABA_IDS = ['02423130', '02423160', '02423380', '02423496', '02423555', '02423647']
+CAHABA_SETS = {'setA': ['02423130', '02423160', '02423496', '02423555', '02423647']}
+for omit in CAHABA_IDS:
+    ids = [i for i in CAHABA_IDS if i != omit]
+    if ids != CAHABA_SETS['setA']:
+        CAHABA_SETS[f'set{len(CAHABA_SETS)}'] = ids
+BATCH_CAHABA = []
+for sname, ids in CAHABA_SETS.items():
+    CAH = f' --extra-targets Cahaba --cahaba-panel v2 --target-stations Cahaba={",".join(ids)}'
+    ARMS[f'C_satcap_cahaba_{sname}'] = ARMS['C_satcap'] + POOL2 + CAH
+    REF[f'C_satcap_cahaba_{sname}'] = 'C_satcap_pool2'
+    BATCH_CAHABA.append(f'C_satcap_cahaba_{sname}')
+    if sname == 'setA':
+        ARMS['C_T20_cahaba_setA'] = ARMS['C_T20'] + POOL2 + CAH
+        ARMS['ta_T20_cahaba_setA'] = ARMS['C_T20'] + POOL2 + TA + CAH
+        REF['C_T20_cahaba_setA'] = 'C_satcap_cahaba_setA'
+        REF['ta_T20_cahaba_setA'] = 'C_T20_cahaba_setA'
+BATCH_CAHABA += ['C_T20_cahaba_setA', 'ta_T20_cahaba_setA']
+CAHABA_OUT = REPO / 'results' / 'v3_rerun' / 'cahaba_v2' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -188,7 +227,7 @@ def run_one(arm, seed, gpu):
         return f'FAIL {stem}: ran on CPU, see {log}'
     if 'Traceback' in txt:
         return f'FAIL {stem}: crashed, see {log}'
-    for t in ('Mendota', 'GA', 'Ohio') + (('Cahaba',) if 'Cahaba' in arm else ()):
+    for t in ('Mendota', 'GA', 'Ohio') + (('Cahaba',) if 'cahaba' in arm.lower() else ()):
         if not re.search(t + r'\s+DO\s+H=14d:\s+R2=', txt):
             return f'FAIL {stem}: no {t} result, see {log}'
     for f in [*(REPO / 'results/v3_rerun/preds').glob(f'{stem}_*.csv'), REPO / f'results/v3_rerun/{stem}.csv',
@@ -206,7 +245,7 @@ def summarize():
     if OUT != LEGACY_OUT:   # reference arms come from earlier lab batches, read only
         own = {f.name for f in dones}
         refs = {REF.get(a, 'A_control') for a in ARMS}
-        for src in (REF_IN_2026_11_20, LAB_OUT_2026_11_20):
+        for src in (REF_IN_2026_11_20, LAB_OUT_2026_11_20, POOL2_OUT):   # POOL2_OUT: *_pool2 references for har / loto / cahaba, read only
             new = [f for f in src.glob('abl_*.done') if f.name not in own
                    and re.search(r'abl_(.+)_s\d+\.done', f.name)[1] in refs]
             dones += new
@@ -255,7 +294,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -266,9 +305,15 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har'):
-        OUT = POOL2_OUT if args.batch == 'pool2' else HAR_OUT if args.batch == 'har' else MSAUG_OUT
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba'):
+        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT}.get(args.batch, MSAUG_OUT)
         extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
+        if args.batch == 'loto':
+            extra += [f'data/pretrain_pool_v2_{t}/harmonized/_descriptors.csv' for t in ('nolake', 'noriver')]
+        if args.batch in ('pool2', 'har', 'cahaba'):
+            extra += ['data/pretrain_pool_v2_rivers/harmonized/_descriptors.csv']
+        if args.batch == 'cahaba':
+            extra += ['data/cahaba_v2/Cahaba_wq_v3.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
         bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
         if bad:
@@ -295,7 +340,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

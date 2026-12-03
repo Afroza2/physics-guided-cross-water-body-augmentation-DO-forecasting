@@ -65,6 +65,8 @@ TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in mai
 TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; None = off (--train-hide)
 SAT_CAP_Q = None  # --sat-cap: fine-tune DOsat bound = this quantile of the target's train DO/DOsat (None = bound at 1.0)
 SAT_CAP = 1.0     # current multiplier on DOsat in the saturation penalty; set per target, 1.0 in pretraining
+CAHABA_PANEL = "v1"   # --cahaba-panel: data/cahaba_<v1|v2>/Cahaba_wq_v3.csv
+TARGET_STATIONS = {}  # --target-stations NAME=id1,id2: keep only these stations of a target; {} = off
 TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
 MENDOTA_DAY = "utc"  # --mendota-day: "utc" = ME_HF_wq_v3.csv (reference), "lst" = ME_HF_wq_v3_lst.csv (UTC-6 days)
 ZERO_SHOT = False  # --zero-shot: no phase 2; pretrained model + pretrain scalers predict the target
@@ -566,7 +568,7 @@ def load_ohio(dd):
 
 
 def load_cahaba(dd):
-    f = REPO_ROOT / "data" / "cahaba_v1" / "Cahaba_wq_v3.csv"
+    f = REPO_ROOT / "data" / f"cahaba_{CAHABA_PANEL}" / "Cahaba_wq_v3.csv"
     df = D.parse_datetime(pd.read_csv(f, low_memory=False))
     df["station_id"] = df["station_id"].astype(str)
     return df, "station_id", "cahaba"
@@ -2470,6 +2472,57 @@ def _target_aug_windows(name, df, station_col, ta, args, clim_frac, phys_params,
     return cat, int(cat[0].shape[0])
 
 
+def _restrict_target_stations(name, df, station_col, ids, args):
+    """--target-stations: keep only the listed stations of a target (ids compared without leading zeros), and say which
+    ones are scored in the test year (the last --test-days days) and why a station is input-only."""
+    norm = lambda x: str(x).strip().lstrip("0")
+    want = [norm(i) for i in ids]
+    have = {norm(x) for x in df[station_col].astype(str)}
+    missing = [i for i in want if i not in have]
+    if missing:
+        raise SystemExit(f"--target-stations {name}: stations {missing} not in the panel (have {sorted(have)})")
+    df = df[df[station_col].astype(str).map(norm).isin(want)].reset_index(drop=True)
+    test_days = getattr(args, "test_days", 0)
+    last = df["datetime"].max()
+    cut = last - pd.Timedelta(days=test_days)
+    print(f"  [target-stations] {name}: this run uses {len(want)} stations ({', '.join(want)}); "
+          f"the other stations of the panel are dropped before windowing.")
+    scored = []
+    for st in want:
+        d = df[df[station_col].astype(str).map(norm) == st]
+        do = d[d["do"].notna()]
+        n_te = int((do["datetime"] > cut).sum())
+        if n_te:
+            scored.append(st)
+            print(f"  [target-stations] {name} {st}: {len(do)} DO days in total, {n_te} in the test year "
+                  f"(last {test_days} d of the panel, {cut.date()} to {last.date()}) -> scored.")
+        else:
+            why = (f"its last DO reading is {do['datetime'].max().date()}, before the test year starts ({cut.date()})"
+                   if len(do) else "it has no DO readings")
+            print(f"  [target-stations] {name} {st}: {len(do)} DO days in total, 0 in the test year -> NOT scored "
+                  f"(input only): {why}.")
+    print(f"  [target-stations] {name}: {len(scored)} of {len(want)} stations are scored ({', '.join(scored) or 'none'}); "
+          f"every scored number below is the pooled score over those {len(scored)} stations.")
+    return df
+
+
+def _print_target_summary(name, rows):
+    """End-of-target table (only with --target-stations): per horizon, model vs persistence on the same cells."""
+    print(f"  [summary] {name}: DO test-year scores, pooled over scored stations (R2 = NSE; persistence = last real DO in the lookback, "
+          f"scored on the cells where it exists).")
+    print(f"  [summary] {'H':>4} {'N cells':>8} {'RMSE mg/L':>10} {'R2=NSE':>8} {'KGE':>8} | {'N pers':>7} {'pers RMSE':>10} {'pers R2':>8} {'model R2 same':>14}")
+    beats = []
+    for H, r in rows.items():
+        print(f"  [summary] {H:>4} {r['N']:>8} {r['rmse']:>10.4f} {r['r2']:>8.4f} {r['kge']:>8.4f} | "
+              f"{r.get('Np', 0):>7} {r.get('rmse_p', float('nan')):>10.4f} {r.get('r2_p', float('nan')):>8.4f} {r.get('r2_m', float('nan')):>14.4f}")
+        if 'rmse_p' in r:
+            beats.append((H, r['r2_m'] > r['r2_p']))
+    if beats:
+        wins = [H for H, b in beats if b]
+        print(f"  [summary] {name}: the model beats persistence (R2 on the same cells) at {len(wins)} of {len(beats)} horizons"
+              f"{' (H=' + ','.join(map(str, wins)) + ')' if wins else ''}.")
+
+
 def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohio_drain_stats=None,
                            bucket_lib=None, morph_stats=None):
     rows = []
@@ -2479,6 +2532,8 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         if loader is None:
             print(f"  [finetune] {name}: no loader, skipped"); continue
         df, station_col, kind = loader(dd)
+        if name in TARGET_STATIONS:
+            df = _restrict_target_stations(name, df, station_col, TARGET_STATIONS[name], args)
         t_start = TARGET_START.get(name)
         if t_start is not None:
             df = df[df["datetime"] >= pd.Timestamp(t_start, tz=df["datetime"].dt.tz)].reset_index(drop=True)
@@ -3071,6 +3126,7 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
         clim_ref_all = w.get("seasonal_chla_at_horizon")
 
         final_viol = viol_hist[-1] if viol_hist else float("nan")
+        _tsum = {}   # per-H summary, printed only with --target-stations
         for var, y_true_all, y_hat, m_all in [
             ("DO", w["y_do"], do_hat_raw, w["m_do"]),
         ] + ([("CHLA", w["y_chla"], chla_hat_raw, w["m_chla"])] if chla_hat is not None else []):
@@ -3106,6 +3162,11 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                             acc = float(np.corrcoef(pred_anom, obs_anom)[0, 1])
                     row["ACC"] = round(acc, 4) if not np.isnan(acc) else float("nan")
                     acc_str = f" ACC={row['ACC']:.4f}" if not np.isnan(acc) else " ACC=nan"
+                if var == "DO" and name in TARGET_STATIONS:
+                    _o, _p = yt, yp
+                    _r = np.corrcoef(_o, _p)[0, 1] if _o.std() > 0 and _p.std() > 0 else float("nan")
+                    _tsum[H] = dict(N=int(len(yt)), rmse=rmse, r2=r2, kge=float(1 - np.sqrt(
+                        (_r - 1) ** 2 + (_p.std() / _o.std() - 1) ** 2 + (_p.mean() / _o.mean() - 1) ** 2)) if _o.std() > 0 else float("nan"))
                 if var == "DO":
                     # Persistence baseline (diagnostic only): forecast = last REAL
                     # DO in the lookback, scored on the same test cells where that
@@ -3123,9 +3184,13 @@ def finetune_and_evaluate(dd, base, args, target_names, desc_df, cond_stats, ohi
                         row["RMSE_persist"] = round(rmse_p, 4)
                         print(f"    {name} {var} H={H}d: PERSIST R2={r2_p:.4f} RMSE={rmse_p:.4f} vs MODEL R2={r2_m:.4f} "
                               f"on N={int(pv.sum())} cells with real last obs")
+                        if H in _tsum:
+                            _tsum[H].update(Np=int(pv.sum()), rmse_p=rmse_p, r2_p=r2_p, r2_m=r2_m)
                 rows.append(row)
                 print(f"    {name} {var} H={H}d: R2={r2:.4f} RMSE={rmse:.4f} N={len(yt)} "
                       f"violation_rate={final_viol:.4f}{acc_str}")
+        if _tsum:
+            _print_target_summary(name, _tsum)
     return rows, window_notes
 
 
@@ -3339,6 +3404,10 @@ def parse_args():
                     help="comma list added after the usual targets, e.g. Cahaba")
     ap.add_argument("--train-hide", dest="train_hide", default="",
                     help="lo,hi: hide this share of window days in each training sample, both phases (E4). Empty = off")
+    ap.add_argument("--cahaba-panel", dest="cahaba_panel", choices=["v1", "v2"], default="v1",
+                    help="Cahaba daily panel: v1 = data/cahaba_v1 (default), v2 = data/cahaba_v2 (adds Helena, West Blocton from IV)")
+    ap.add_argument("--target-stations", dest="target_stations", action="append", default=[],
+                    help="NAME=id1,id2,... keep only these stations of a target (repeat or separate NAME=... groups with ';'). Default off")
     ap.add_argument("--target-keep", dest="target_keep", type=float, default=None,
                     help="share (0-1] of target DO readings kept before the test period (thinning test). Default all")
     ap.add_argument("--sat-cap", dest="sat_cap", type=float, default=None,
@@ -3469,6 +3538,12 @@ if __name__ == "__main__":
     # knob. Defaults reproduce the round-2 behaviour exactly.
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
+    globals()["CAHABA_PANEL"] = args.cahaba_panel
+    for grp in (g for a in args.target_stations for g in a.split(";") if g.strip()):
+        tname, _, tids = grp.partition("=")
+        if not tids:
+            raise SystemExit("--target-stations needs NAME=id1,id2,...")
+        TARGET_STATIONS[tname.strip()] = [i.strip() for i in tids.split(",") if i.strip()]
     if args.target_keep is not None:
         if not 0 < args.target_keep <= 1:
             raise SystemExit("--target-keep must be in (0, 1]")

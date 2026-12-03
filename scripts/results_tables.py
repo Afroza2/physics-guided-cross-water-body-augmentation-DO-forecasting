@@ -28,7 +28,10 @@ DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C
         REPO / 'results/lab_pc_2026-11-20/gpu',                               # C_satcap_lst, C_zero_shot, C_hist30/90
         REPO / 'results/v3_rerun/msaug_v1/gpu',                               # augmentation / input arms, coldstart, lowdata
         REPO / 'results/v3_rerun/spatial_csatcap_v1/gpu',                     # spatial ablation on C_satcap
-        REPO / 'results/v3_rerun/pool2_rivers_v1/gpu']                        # pool v2 (12 USGS rivers added), 2026-12-01
+        REPO / 'results/v3_rerun/pool2_rivers_v1/gpu',                        # pool v2 (12 USGS rivers added), 2026-12-01
+        REPO / 'results/v3_rerun/haraug_v1/gpu',                              # HAR-aug / target-aug on pool v2 (Table I)
+        REPO / 'results/v3_rerun/loto_v1/gpu',                                # leave-one-type-out pools (Table J)
+        REPO / 'results/v3_rerun/cahaba_v2/gpu']                              # Cahaba daily panel v2, 6 five-station sets (Table K)
 OUT_MD = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
 OUT_CSV = REPO / 'results/v3_rerun/RESULTS_TABLES_long.csv'
 OUT_ST = REPO / 'results/v3_rerun/RESULTS_TABLES_by_station.csv'
@@ -37,8 +40,8 @@ LAB_METRICS = REPO / 'results/lab_pc_2026-11-20/cpu/metrics/metrics_mean_sd.csv'
 GROUPS, HS = ['GA', 'Mendota', 'Ohio'], [1, 3, 5, 7, 14]
 NO_TRAIN = {('Ohio', '3145483'): 'Ohio_03145483'}
 METRICS = [('R2_NSE', 'R2 = NSE', +1), ('RMSE', 'RMSE, mg/L', -1), ('KGE', 'KGE', +1)]   # sign: +1 higher is better
-MODEL = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
-PERSIST = re.compile(r'(Mendota|GA|Ohio)\s+DO\s+H=(\d+)d:\s+PERSIST R2=([-\d.]+)\s+RMSE=([-\d.]+) vs MODEL R2=([-\d.]+) on N=(\d+)')
+MODEL = re.compile(r'(Mendota|GA|Ohio|Cahaba)\s+DO\s+H=(\d+)d:\s+R2=([-\d.]+)\s+RMSE=([-\d.]+)\s+N=(\d+)')
+PERSIST = re.compile(r'(Mendota|GA|Ohio|Cahaba)\s+DO\s+H=(\d+)d:\s+PERSIST R2=([-\d.]+)\s+RMSE=([-\d.]+) vs MODEL R2=([-\d.]+) on N=(\d+)')
 # (title, note, [(arm, reference arm or None)])
 TABLES = [
     ('Table A. Reference model (C_satcap)', '', [('C_satcap', None)]),
@@ -64,7 +67,49 @@ TABLES = [
     ('Table H2. River-only temporal augmentation on pool v2',
      'Each arm vs the same regime on the same pool without augmentation (gap fill <= 3 d, donors = river cells only).',
      [(f'augriv_{r}{s}', f'C_{r}{s}') for s in ('_pool2', '_pool2_bt') for r in ('T20', 'T05', 'hist30')]),
+    ('Table I. HAR-aug on pool v2 (pool augmentation, target augmentation, both)',
+     'Compared: har = augment the pool, ta = augment the target, harta = both, each vs the same regime without augmentation on pool v2 (reference = the *_pool2 arm, option (a) balancing).\n'
+     'Gain / tie / loss: **+** / no mark / **−** when |mean gap| > the larger seed sd (seeds finished by both arms; for RMSE lower is better).',
+     [(f'{t}_{r}_pool2', f'C_{r}_pool2') for r in ('T05', 'T20', 'hist30', 'satcap') for t in ('har', 'ta', 'harta')]),
+    ('Table J. Leave-one-type-out (LOTO) pretraining pools',
+     'Compared: pretraining without a water-body type (nolake: lakes + FCR reservoir removed, tested on Mendota; noriver: all 16 rivers removed, tested on GA and Ohio) vs the full pool v2 (reference = the *_pool2 arm); ta_T20 is also compared with C_T20 inside the same LOTO pool.\n'
+     'Gain / tie / loss: **+** / no mark / **−** when |mean gap| > the larger seed sd (seeds finished by both arms; for RMSE lower is better). Held-out type columns: nolake -> Mendota, noriver -> GA, Ohio.',
+     [('C_satcap_nolake', 'C_satcap_pool2'), ('C_T20_nolake', 'C_T20_pool2'), ('ta_T20_nolake', 'C_T20_nolake'), ('ta_T20_nolake', 'C_T20_pool2'),
+      ('C_satcap_noriver', 'C_satcap_pool2'), ('C_T20_noriver', 'C_T20_pool2'), ('ta_T20_noriver', 'C_T20_noriver'), ('ta_T20_noriver', 'C_T20_pool2')]),
 ]
+CAH_SETS = ['setA', 'set1', 'set2', 'set3', 'set4', 'set5']
+CAH_STATIONS = {}
+
+
+def cahaba_table(df, seeds):
+    """Table K: Cahaba daily panel v2, one arm per five-station set, pooled over the scored stations."""
+    out = ['## Table K. Cahaba River daily panel v2, all six five-station sets',
+           'Compared: C_satcap + pool v2 fine-tuned on each five-station set (FSGCN names no stations; C(6,5) = 6 sets, set A = Trussville, Whites Chapel, Hoover, Helena, West Blocton). Cells = mean ± sd over seeds, scored pooled over the stations that have DO in the test year; reference rows for T20 / ta_T20 on set A are the same-set arms noted in the "vs" column.\n'
+           'Gain / tie / loss (rows with a reference only): **+** / no mark / **−** when |mean gap| > the larger seed sd (RMSE: lower is better). Mean and range across sets are over the set means.', '']
+    arms = [f'C_satcap_cahaba_{s}' for s in CAH_SETS]
+    got = [a for a in arms if seeds.get(a, 0)]
+    cols = ' | '.join(f'H{h}' for h in HS)
+    names = {'02423130': 'Trussville', '02423160': 'Whites Chapel', '02423380': 'Mountain Brook', '02423496': 'Hoover',
+             '02423555': 'Helena', '02423647': 'West Blocton'}
+    for col, label, sign in METRICS:
+        out += [f'**{label}**', '', f'| arm | vs | seeds | {cols} |', '|---|---|---|' + '---|' * len(HS)]
+        for a in arms:
+            n = seeds.get(a, 0)
+            out.append(f'| {a} | | {n}/5{"" if n else " pending"} | ' + ' | '.join(cell(df, a, None, 'Cahaba', h, col, sign) if n else '' for h in HS) + ' |')
+        if got:
+            m = {h: [df[(df.arm == a) & (df.target == 'Cahaba') & (df.H == h)][col].mean() for a in got] for h in HS}
+            out.append(f'| mean across {len(got)} sets | | | ' + ' | '.join(f'{np.nanmean(m[h]):.3f}' for h in HS) + ' |')
+            out.append(f'| range across sets (min – max) | | | ' + ' | '.join(f'{np.nanmin(m[h]):.3f} – {np.nanmax(m[h]):.3f}' for h in HS) + ' |')
+        for a, ref in (('C_T20_cahaba_setA', 'C_satcap_cahaba_setA'), ('ta_T20_cahaba_setA', 'C_T20_cahaba_setA')):
+            n = seeds.get(a, 0)
+            out.append(f'| {a} | {ref} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cell(df, a, ref, 'Cahaba', h, col, sign) if n else '' for h in HS) + ' |')
+        out.append('')
+    out += ['**Stations scored per set** (test-year DO days at H7, seed mean over runs; stations with no DO in the test year are input only, e.g. Mountain Brook 02423380, DO ends 2025-04-25)', '']
+    for a in arms + ['C_T20_cahaba_setA', 'ta_T20_cahaba_setA']:
+        st = CAH_STATIONS.get(a)
+        out.append(f'- {a}: ' + ('pending' if not st else ', '.join(f'{names.get(k.zfill(8), k)} {k.zfill(8)} (N={v})' for k, v in sorted(st.items()))))
+    out.append('')
+    return out
 
 
 def score(o, p):
@@ -81,6 +126,8 @@ def score(o, p):
 def load():
     """Per (arm, seed): metrics from the prediction files, plus the R2/RMSE and persistence lines of the log."""
     rows, logs, pers, stn, seen = [], [], [], [], set()
+    global CAH_STATIONS
+    CAH_STATIONS = {}   # arm -> {station: test-year DO days at H=7} (Table K note)
     for d in DIRS:
         for done in sorted(d.glob('abl_*.done')):
             arm, seed = re.search(r'abl_(.+)_s(\d+)\.done', done.name).groups()
@@ -95,11 +142,13 @@ def load():
                 if p:
                     pers.append(dict(arm=arm, seed=int(seed), target=p[1], H=int(p[2]), R2_persist=float(p[3]),
                                      RMSE_persist=float(p[4]), R2_model_same=float(p[5])))
-            for t in GROUPS:
+            for t in GROUPS + ['Cahaba']:
                 f = next((x for x in (d / f'abl_{arm}_s{seed}_{t}.csv', d / 'preds' / f'abl_{arm}_s{seed}_{t}.csv') if x.exists()), None)
                 if f is None:
                     continue
                 p = pd.read_csv(f, dtype={'station': str})
+                if t == 'Cahaba':
+                    CAH_STATIONS.setdefault(arm, {}).update(p[p.H == 7].groupby(p['station'].map(lambda s: str(s).strip().lstrip('0'))).size().to_dict())
                 st = p['station'].map(lambda s: str(s).strip().lstrip('0'))
                 p['group'] = [NO_TRAIN.get((t, x), t) for x in st]
                 if t in MULTI:
@@ -137,7 +186,7 @@ def main():
     long.to_csv(OUT_CSV, index=False)
     cols = ' | '.join(f'{t} H{h}' for t in GROUPS for h in HS)
     out = ['# Results tables — DO, lab RTX 5070 runs (generated by scripts/results_tables.py; do not edit by hand)', '',
-           'Source: saved test predictions of runs with a .done file in ' + ', '.join(f'`{d.relative_to(REPO)}`' for d in DIRS) + '.',
+           'Source: saved test predictions of runs with a .done file in ' + ', '.join(f'`{d.relative_to(REPO)}`' for d in DIRS if d.exists()) + '.',
            'Each value = mean over seeds (count in the "seeds" column; seeds 1337, 42, 123, 7, 2024). Flags per arm: `scripts/run_local_gpu.py` (BASE + ARMS).',
            'R2 = NSE = 1 − SSE/SST. KGE = 1 − sqrt((r−1)² + (α−1)² + (β−1)²). RMSE in mg/L. MAE, PBIAS, N and Ohio 03145483: `RESULTS_TABLES_long.csv`.',
            'Ohio = 13 stations with training labels (03145483 separate, CSV only). Test window: 365 days per target (`--test-days 365`).',
@@ -159,6 +208,7 @@ def main():
             for label, c in (('persistence R2', 'R2_persist'), ('model R2, same cells', 'R2_model_same'), ('persistence RMSE, mg/L', 'RMSE_persist')):
                 out.append(f'| {label} | ' + ' | '.join(f'{p.loc[(t, h), c]:.3f}' if (t, h) in p.index else '' for t in GROUPS for h in HS) + ' |')
             out.append('')
+    out += cahaba_table(df, seeds)
     # per-station scores: metric per station and seed, then mean over seeds per station
     num_s = ['N', 'RMSE', 'MAE', 'R2_NSE', 'KGE', 'PBIAS']
     gs = stn.groupby(['arm', 'target', 'station', 'H'])[num_s]
