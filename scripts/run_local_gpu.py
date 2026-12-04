@@ -12,6 +12,7 @@ first; every other arm is compared only against the control from this same GPU.
     python scripts/run_local_gpu.py --batch har --jobs 3       # HAR-aug / target-aug on pool v2, vs the *_pool2 arms
     python scripts/run_local_gpu.py --batch loto --jobs 3      # leave-one-type-out pools (no lake / no river), vs *_pool2
     python scripts/run_local_gpu.py --batch cahaba --jobs 3    # Cahaba daily panel v2, all 6 five-station sets
+    python scripts/run_local_gpu.py --batch algo --jobs 2      # current algorithm: Cahaba 6 sets + LakeBeD-matched Mendota
 
 Re-running skips finished (arm, seed) pairs. Outputs: results/v3_rerun/local_gpu/.
 """
@@ -173,6 +174,25 @@ for sname, ids in CAHABA_SETS.items():
         REF['ta_T20_cahaba_setA'] = 'C_T20_cahaba_setA'
 BATCH_CAHABA += ['C_T20_cahaba_setA', 'ta_T20_cahaba_setA']
 CAHABA_OUT = REPO / 'results' / 'v3_rerun' / 'cahaba_v2' / 'gpu'
+# 2026-12-04 current algorithm (target augmentation ON, K=2; project-memory/2026-12-03_target_aug_no_cherrypick.md):
+# (1) Cahaba, all 6 five-station sets at full data, vs the same set without augmentation;
+# (2) LakeBeD-US-matched Mendota (McAfee et al. 2025 ESSD Sec. 4.1; project-memory/2026-12-03_lakebed_depth_handling.md):
+#     1 m buoy only (--mendota-source hf), from 2006-06-28, 21-day lookback, horizons 1..14, test anchors from
+#     2022-03-14 (= LakeBeD Table 7 first test look-back end) via --test-days 624, validation = 10 % of all
+#     (--val-frac 0.111 of the pre-test windows). Their 80/10/10 --split-ratio path is not used because --target-aug
+#     is not implemented with it. Mendota only (--only-targets).
+BATCH_ALGO = []
+for sname in CAHABA_SETS:
+    ARMS[f'ta_satcap_cahaba_{sname}'] = ARMS[f'C_satcap_cahaba_{sname}'] + TA
+    REF[f'ta_satcap_cahaba_{sname}'] = f'C_satcap_cahaba_{sname}'
+    BATCH_ALGO.append(f'ta_satcap_cahaba_{sname}')
+LAKEBED = (' --lookback 21 --mendota-source hf --test-days 624 --val-frac 0.111 --target-start Mendota=2006-06-28'
+           ' --horizons 1,2,3,4,5,6,7,8,9,10,11,12,13,14 --only-targets Mendota')
+ARMS['C_satcap_lakebed'] = ARMS['C_satcap'] + POOL2 + LAKEBED
+ARMS['ta_satcap_lakebed'] = ARMS['C_satcap'] + POOL2 + TA + LAKEBED
+REF['ta_satcap_lakebed'] = 'C_satcap_lakebed'
+BATCH_ALGO = ['C_satcap_lakebed', 'ta_satcap_lakebed'] + BATCH_ALGO
+ALGO_OUT = REPO / 'results' / 'v3_rerun' / 'algo_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -227,7 +247,7 @@ def run_one(arm, seed, gpu):
         return f'FAIL {stem}: ran on CPU, see {log}'
     if 'Traceback' in txt:
         return f'FAIL {stem}: crashed, see {log}'
-    for t in ('Mendota', 'GA', 'Ohio') + (('Cahaba',) if 'cahaba' in arm.lower() else ()):
+    for t in (('Mendota',) if 'lakebed' in arm else ('Mendota', 'GA', 'Ohio')) + (('Cahaba',) if 'cahaba' in arm.lower() else ()):
         if not re.search(t + r'\s+DO\s+H=14d:\s+R2=', txt):
             return f'FAIL {stem}: no {t} result, see {log}'
     for f in [*(REPO / 'results/v3_rerun/preds').glob(f'{stem}_*.csv'), REPO / f'results/v3_rerun/{stem}.csv',
@@ -294,7 +314,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -305,14 +325,14 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba'):
-        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT}.get(args.batch, MSAUG_OUT)
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo'):
+        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT}.get(args.batch, MSAUG_OUT)
         extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         if args.batch == 'loto':
             extra += [f'data/pretrain_pool_v2_{t}/harmonized/_descriptors.csv' for t in ('nolake', 'noriver')]
-        if args.batch in ('pool2', 'har', 'cahaba'):
+        if args.batch in ('pool2', 'har', 'cahaba', 'algo'):
             extra += ['data/pretrain_pool_v2_rivers/harmonized/_descriptors.csv']
-        if args.batch == 'cahaba':
+        if args.batch in ('cahaba', 'algo'):
             extra += ['data/cahaba_v2/Cahaba_wq_v3.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
         bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
@@ -340,7 +360,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:

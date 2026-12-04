@@ -68,6 +68,7 @@ SAT_CAP = 1.0     # current multiplier on DOsat in the saturation penalty; set p
 CAHABA_PANEL = "v1"   # --cahaba-panel: data/cahaba_<v1|v2>/Cahaba_wq_v3.csv
 TARGET_STATIONS = {}  # --target-stations NAME=id1,id2: keep only these stations of a target; {} = off
 TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
+MENDOTA_SOURCE = "merged"  # --mendota-source: "merged" = LF+HF (reference), "hf" = 1 m buoy file only (LakeBeD-matched)
 MENDOTA_DAY = "utc"  # --mendota-day: "utc" = ME_HF_wq_v3.csv (reference), "lst" = ME_HF_wq_v3_lst.csv (UTC-6 days)
 ZERO_SHOT = False  # --zero-shot: no phase 2; pretrained model + pretrain scalers predict the target
 TARGET_HISTORY_DAYS = None  # --target-history-days N: target keeps only its last N days before the test cut
@@ -406,6 +407,15 @@ def check_ga_edge_alignment():
 def load_mendota(dd):
     if MENDOTA_DAY == "lst":
         return _load_mendota_lst(dd), None, None
+    if MENDOTA_SOURCE == "hf":   # LakeBeD-matched: buoy only (DO at 1 m), no profile-median LF rows
+        df = D.parse_datetime(pd.read_csv(Path(dd) / "ME_HF_wq_v3.csv", low_memory=False))
+        for c in D.DYN_COLS:
+            if c not in df.columns:
+                df[c] = np.nan
+        df = df.sort_values("datetime").reset_index(drop=True)
+        print(f"  [mendota-source hf] Mendota DO from the 1 m buoy file only: {int(df['do'].notna().sum())} DO days, "
+              f"{df['datetime'].min().date()} .. {df['datetime'].max().date()} (manual profile samples left out, as in LakeBeD-US)")
+        return df, None, None
     df = D.load_lake_v3(dd, "ME")
     return df, None, None  # station_col=None (S=1), no coords needed
 
@@ -3419,6 +3429,12 @@ def parse_args():
                          "targets crossing both boundaries. Overrides --test-days and --val-frac.")
     ap.add_argument("--target-start", dest="target_start", default="",
                     help="per-target first date, e.g. Mendota=2016-01-01,Ohio=2020-01-01")
+    ap.add_argument("--mendota-source", dest="mendota_source", choices=["merged", "hf"], default="merged",
+                    help="Mendota DO rows: merged = LF+HF files (default), hf = 1 m buoy file only (LakeBeD-US match)")
+    ap.add_argument("--lookback", dest="lookback", type=int, default=None,
+                    help="input window length in days (default 14 = data.LOOKBACK). 21 = LakeBeD-US match")
+    ap.add_argument("--only-targets", dest="only_targets", default="",
+                    help="comma list: run only these targets (e.g. Mendota). Default all")
     ap.add_argument("--mendota-day", dest="mendota_day", choices=["utc", "lst"], default="utc",
                     help="Mendota HF day boundary: utc = ME_HF_wq_v3.csv (default), lst = ME_HF_wq_v3_lst.csv (UTC-6)")
     ap.add_argument("--zero-shot", dest="zero_shot", action="store_true", default=False,
@@ -3539,6 +3555,13 @@ if __name__ == "__main__":
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
     globals()["CAHABA_PANEL"] = args.cahaba_panel
+    globals()["MENDOTA_SOURCE"] = args.mendota_source
+    if args.lookback is not None:
+        if not 2 <= args.lookback <= 60:
+            raise SystemExit("--lookback must be in [2, 60] (encoder positional table has 64 slots)")
+        D.LOOKBACK = args.lookback
+        print(f"[lookback] Input window = {D.LOOKBACK} days for pretraining and fine-tuning (default 14). "
+              f"The decay-input time cap inside the model stays at 14 days (model.py DecayInput default).")
     for grp in (g for a in args.target_stations for g in a.split(";") if g.strip()):
         tname, _, tids = grp.partition("=")
         if not tids:
@@ -3581,6 +3604,10 @@ if __name__ == "__main__":
     if OUT_DIR is not None:
         out_dir = OUT_DIR
     targets += [t for t in args.extra_targets.split(",") if t]
+    if args.only_targets:
+        keep = [t for t in args.only_targets.split(",") if t]
+        targets = [t for t in targets if t in keep]
+        print(f"[only-targets] Running targets {targets} only (pretraining unchanged).")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
