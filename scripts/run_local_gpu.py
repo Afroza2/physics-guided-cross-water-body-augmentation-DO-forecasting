@@ -193,6 +193,16 @@ ARMS['ta_satcap_lakebed'] = ARMS['C_satcap'] + POOL2 + TA + LAKEBED
 REF['ta_satcap_lakebed'] = 'C_satcap_lakebed'
 BATCH_ALGO = ['C_satcap_lakebed', 'ta_satcap_lakebed'] + BATCH_ALGO
 ALGO_OUT = REPO / 'results' / 'v3_rerun' / 'algo_v1' / 'gpu'
+# 2026-12-04 imp0 check (project-memory/2026-12-04_impute_linear_status.md): does the Mendota limited-data result hold
+# with --impute none? --impute linear shifts the input scaling of Mendota's sparse chla_ugl/tn/tp by 4-5.5 sd
+# (results/dataset_audit/IMPUTE_SCALING_CHECK_2026-12-04.md). Same arms as Table I (pool2 / haraug), all targets,
+# --impute none appended (argparse: last value wins). 5 % pair first.
+BATCH_IMP0 = []
+for _k in ('T05', 'satcap', 'T20', 'hist30'):
+    for _a in (f'C_{_k}_pool2', f'ta_{_k}_pool2'):
+        ARMS[f'{_a}_imp0'] = ARMS[_a] + ' --impute none'
+        BATCH_IMP0.append(f'{_a}_imp0')
+IMP0_OUT = REPO / 'results' / 'v3_rerun' / 'imp0_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -314,7 +324,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -325,12 +335,12 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo'):
-        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT}.get(args.batch, MSAUG_OUT)
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0'):
+        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT, 'imp0': IMP0_OUT}.get(args.batch, MSAUG_OUT)
         extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         if args.batch == 'loto':
             extra += [f'data/pretrain_pool_v2_{t}/harmonized/_descriptors.csv' for t in ('nolake', 'noriver')]
-        if args.batch in ('pool2', 'har', 'cahaba', 'algo'):
+        if args.batch in ('pool2', 'har', 'cahaba', 'algo', 'imp0'):
             extra += ['data/pretrain_pool_v2_rivers/harmonized/_descriptors.csv']
         if args.batch in ('cahaba', 'algo'):
             extra += ['data/cahaba_v2/Cahaba_wq_v3.csv']
@@ -360,7 +370,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO, 'imp0': BATCH_IMP0}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:
