@@ -31,7 +31,8 @@ DIRS = [REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e',   # C
         REPO / 'results/v3_rerun/pool2_rivers_v1/gpu',                        # pool v2 (12 USGS rivers added), 2026-12-01
         REPO / 'results/v3_rerun/haraug_v1/gpu',                              # HAR-aug / target-aug on pool v2 (Table I)
         REPO / 'results/v3_rerun/loto_v1/gpu',                                # leave-one-type-out pools (Table J)
-        REPO / 'results/v3_rerun/cahaba_v2/gpu']                              # Cahaba daily panel v2, 6 five-station sets (Table K)
+        REPO / 'results/v3_rerun/cahaba_v2/gpu',                              # Cahaba daily panel v2, 6 five-station sets (Table K)
+        REPO / 'results/v3_rerun/algo_v1/gpu']                                # current algorithm: Cahaba ta_satcap per set (Table K); LakeBeD-matched Mendota scored by score_lakebed_match.py
 OUT_MD = REPO / 'results/v3_rerun/RESULTS_TABLES.md'
 OUT_CSV = REPO / 'results/v3_rerun/RESULTS_TABLES_long.csv'
 OUT_ST = REPO / 'results/v3_rerun/RESULTS_TABLES_by_station.csv'
@@ -100,6 +101,15 @@ def cahaba_table(df, seeds):
             m = {h: [df[(df.arm == a) & (df.target == 'Cahaba') & (df.H == h)][col].mean() for a in got] for h in HS}
             out.append(f'| mean across {len(got)} sets | | | ' + ' | '.join(f'{np.nanmean(m[h]):.3f}' for h in HS) + ' |')
             out.append(f'| range across sets (min – max) | | | ' + ' | '.join(f'{np.nanmin(m[h]):.3f} – {np.nanmax(m[h]):.3f}' for h in HS) + ' |')
+        ta_arms = [f'ta_satcap_cahaba_{s}' for s in CAH_SETS]   # current algorithm (target augmentation ON), vs same set OFF
+        for a in ta_arms:
+            n = seeds.get(a, 0)
+            out.append(f'| {a} | C_satcap_cahaba_{a.rsplit("_", 1)[1]} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cell(df, a, f'C_satcap_cahaba_{a.rsplit("_", 1)[1]}', 'Cahaba', h, col, sign) if n else '' for h in HS) + ' |')
+        got_ta = [a for a in ta_arms if seeds.get(a, 0)]
+        if got_ta:
+            m = {h: [df[(df.arm == a) & (df.target == 'Cahaba') & (df.H == h)][col].mean() for a in got_ta] for h in HS}
+            out.append(f'| ta: mean across {len(got_ta)} sets | | | ' + ' | '.join(f'{np.nanmean(m[h]):.3f}' for h in HS) + ' |')
+            out.append(f'| ta: range across sets (min – max) | | | ' + ' | '.join(f'{np.nanmin(m[h]):.3f} – {np.nanmax(m[h]):.3f}' for h in HS) + ' |')
         for a, ref in (('C_T20_cahaba_setA', 'C_satcap_cahaba_setA'), ('ta_T20_cahaba_setA', 'C_T20_cahaba_setA')):
             n = seeds.get(a, 0)
             out.append(f'| {a} | {ref} | {n}/5{"" if n else " pending"} | ' + ' | '.join(cell(df, a, ref, 'Cahaba', h, col, sign) if n else '' for h in HS) + ' |')
