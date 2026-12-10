@@ -203,6 +203,52 @@ for _k in ('T05', 'satcap', 'T20', 'hist30'):
         ARMS[f'{_a}_imp0'] = ARMS[_a] + ' --impute none'
         BATCH_IMP0.append(f'{_a}_imp0')
 IMP0_OUT = REPO / 'results' / 'v3_rerun' / 'imp0_v1' / 'gpu'
+# 2026-12-10 everything without interpolation (Overleaf_results_pack/RUNS_TO_DO.md). '--impute none' appended
+# (argparse: last value wins). cahaba0 = RUNS_TO_DO rows 2 + 7 (all 6 sets, with and without target augmentation);
+# rest0 = rows 1, 3-6, 8-14. Row 15 (lambda weight values) needs a new flag, not here.
+IMP = ' --impute none'
+BATCH_CAH0 = []
+for _s in CAHABA_SETS:
+    for _a in (f'C_satcap_cahaba_{_s}', f'ta_satcap_cahaba_{_s}'):
+        BATCH_CAH0.append(_a + '_imp0')
+for _a in ('C_T20_cahaba_setA', 'ta_T20_cahaba_setA'):
+    BATCH_CAH0.append(_a + '_imp0')
+for _a in BATCH_CAH0:
+    ARMS[_a] = ARMS[_a[:-5]] + IMP
+    REF[_a] = REF[_a[:-5]] + '_imp0'
+REF['C_satcap_cahaba_setA_imp0'] = 'C_satcap_pool2_imp0'
+for _s in list(CAHABA_SETS)[1:]:
+    REF[f'C_satcap_cahaba_{_s}_imp0'] = 'C_satcap_pool2_imp0'
+BATCH_REST0 = []
+def _add(name, base, extra, ref):
+    ARMS[name] = ARMS[base] + extra + IMP
+    REF[name] = ref
+    BATCH_REST0.append(name)
+_add('C_satcap_lakebed_imp0', 'C_satcap_lakebed', '', 'C_satcap_lakebed')                      # row 1
+_add('ta_satcap_lakebed_imp0', 'C_satcap_lakebed', TA, 'C_satcap_lakebed_imp0')
+for _k in ('satcap', 'T20', 'T05'):                                                          # rows 3-4
+    for _t in ('C', 'ta'):
+        _add(f'{_t}_{_k}_pool2_notransfer_imp0', f'{_t}_{_k}_pool2', ' --no-transfer', f'{_t}_{_k}_pool2_imp0')
+_add('C_satcap_pool2_zeroshot_imp0', 'C_satcap_pool2', ' --zero-shot', 'C_satcap_pool2_imp0')   # row 5
+for _p in ('nolake', 'noriver'):                                                             # rows 6, 8
+    for _r in ('C_satcap', 'C_T20', 'ta_T20'):
+        _add(f'{_r}_{_p}_imp0', f'{_r}_{_p}', '', _r + '_pool2_imp0')
+    _pool = NOLAKE if _p == 'nolake' else NORIVER
+    ARMS[f'C_T05_{_p}'] = ARMS['C_T05'] + _pool
+    ARMS[f'ta_T05_{_p}'] = ARMS['C_T05'] + _pool + TA
+    _add(f'C_T05_{_p}_imp0', f'C_T05_{_p}', '', 'C_T05_pool2_imp0')
+    _add(f'ta_T05_{_p}_imp0', f'ta_T05_{_p}', '', f'C_T05_{_p}_imp0')
+for _k in ('satcap', 'T05'):                                                                 # rows 9, 11
+    _add(f'ta_{_k}_pool2_physoff_imp0', f'ta_{_k}_pool2', ' --lambda off', f'ta_{_k}_pool2_imp0')
+    _add(f'ta_{_k}_pool2_filmoff_imp0', f'ta_{_k}_pool2', ' --cond global', f'ta_{_k}_pool2_imp0')
+for _m in ('sat_only', 'fd_only'):                                                           # row 10
+    _add(f'ta_T05_pool2_{_m}_imp0', 'ta_T05_pool2', f' --lambda {_m}', 'ta_T05_pool2_imp0')
+_add('C_T05_pool2_rawtarget_imp0', 'C_T05_pool2', ' --do-target absolute', 'C_T05_pool2_imp0')  # row 12
+_add('ta_T05_pool2_smoteoff_imp0', 'ta_T05_pool2', ' --balance off', 'ta_T05_pool2_imp0')       # row 13
+for _k in ('T05', 'T20'):                                                                    # row 14
+    for _n in (1, 4):
+        _add(f'ta_{_k}_pool2_K{_n}_imp0', f'ta_{_k}_pool2', f' --target-aug {_n}', f'ta_{_k}_pool2_imp0')
+FINAL_OUT = REPO / 'results' / 'v3_rerun' / 'final_imp0' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -275,7 +321,7 @@ def summarize():
     if OUT != LEGACY_OUT:   # reference arms come from earlier lab batches, read only
         own = {f.name for f in dones}
         refs = {REF.get(a, 'A_control') for a in ARMS}
-        for src in (REF_IN_2026_11_20, LAB_OUT_2026_11_20, POOL2_OUT):   # POOL2_OUT: *_pool2 references for har / loto / cahaba, read only
+        for src in (REF_IN_2026_11_20, LAB_OUT_2026_11_20, POOL2_OUT, IMP0_OUT):   # POOL2_OUT: *_pool2 references for har / loto / cahaba, read only
             new = [f for f in src.glob('abl_*.done') if f.name not in own
                    and re.search(r'abl_(.+)_s\d+\.done', f.name)[1] in refs]
             dones += new
@@ -324,7 +370,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -335,14 +381,14 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0'):
-        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT, 'imp0': IMP0_OUT}.get(args.batch, MSAUG_OUT)
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0'):
+        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT, 'imp0': IMP0_OUT, 'cahaba0': FINAL_OUT, 'rest0': FINAL_OUT}.get(args.batch, MSAUG_OUT)
         extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
-        if args.batch == 'loto':
+        if args.batch in ('loto', 'rest0'):
             extra += [f'data/pretrain_pool_v2_{t}/harmonized/_descriptors.csv' for t in ('nolake', 'noriver')]
-        if args.batch in ('pool2', 'har', 'cahaba', 'algo', 'imp0'):
+        if args.batch in ('pool2', 'har', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0'):
             extra += ['data/pretrain_pool_v2_rivers/harmonized/_descriptors.csv']
-        if args.batch in ('cahaba', 'algo'):
+        if args.batch in ('cahaba', 'algo', 'cahaba0'):
             extra += ['data/cahaba_v2/Cahaba_wq_v3.csv']
         extra += [f'data/diel_features_v1/{k}.csv' for k in ('GA', 'Ohio', 'Mendota', 'nerrs_gtmfmwq', 'lakebed_SP')]
         bad = [p for p in REQUIRED + extra if not (REPO / p).is_file() or (REPO / p).stat().st_size == 0]
@@ -370,7 +416,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO, 'imp0': BATCH_IMP0}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO, 'imp0': BATCH_IMP0, 'cahaba0': BATCH_CAH0, 'rest0': BATCH_REST0}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:
