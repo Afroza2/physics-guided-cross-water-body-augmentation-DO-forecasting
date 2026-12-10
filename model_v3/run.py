@@ -78,6 +78,7 @@ COMP_COLS = ["comp_trend", "comp_seasonal", "comp_synoptic"]  # --components-inp
 DIEL_ON = False
 COMP_ON = False
 DIEL_DIR = REPO_ROOT / "data" / "diel_features_v1"
+LAMBDA_SCALE = 1.0  # --lambda-scale: multiplies both physics weights after the lambda mode (1.0 = unchanged)
 CONTRASTIVE_LAMBDA = 0.0  # Co-TSFA alignment weight; 0.0 = off (set from --contrastive/--contrastive-lambda in main)
 LR_PRETRAIN = 0.0004
 LR_FINETUNE = 0.0005
@@ -1106,6 +1107,8 @@ def train_pistnn(model, batch, edge_feats_t, sy_do, sy_chla, phys_params, epochs
                     lam_sat_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
+            if LAMBDA_SCALE != 1.0:
+                lam_fd_use, lam_sat_use = lam_fd_use * LAMBDA_SCALE, lam_sat_use * LAMBDA_SCALE
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
             if CONTRASTIVE_LAMBDA > 0.0:
                 loss = loss + CONTRASTIVE_LAMBDA * l_align
@@ -1377,6 +1380,8 @@ def train_pistnn_multigroup(model, groups, sy_do, sy_chla, epochs, lr, phase,
                     lam_sat_use = 0.0
                 l_fd_for_loss, l_sat_for_loss = l_fd_norm, l_sat_norm
 
+            if LAMBDA_SCALE != 1.0:
+                lam_fd_use, lam_sat_use = lam_fd_use * LAMBDA_SCALE, lam_sat_use * LAMBDA_SCALE
             loss = l_data + lam_fd_use * l_fd_for_loss + lam_sat_use * l_sat_for_loss
             loss.backward()
 
@@ -3341,6 +3346,8 @@ def parse_args():
                          "(gain init 1, learned). Default off = byte-identical.")
     ap.add_argument("--contrastive", choices=["off", "on"], default="off",
                     help="Co-TSFA latent/output alignment loss (arXiv:2512.11526); default off = no extra forward/loss")
+    ap.add_argument("--lambda-scale", dest="lambda_scale", type=float, default=1.0,
+                    help="multiply both physics-loss weights by this value (sensitivity; default 1.0 = unchanged)")
     ap.add_argument("--contrastive-lambda", dest="contrastive_lambda", type=float, default=0.1,
                     help="Weight of L_align when --contrastive on (default 0.1)")
     ap.add_argument("--patch-size", dest="patch_size", type=int, default=7,
@@ -3555,6 +3562,9 @@ if __name__ == "__main__":
     BATCH_SIZE = args.batch_size
     CONTRASTIVE_LAMBDA = args.contrastive_lambda if args.contrastive == "on" else 0.0
     globals()["CAHABA_PANEL"] = args.cahaba_panel
+    globals()["LAMBDA_SCALE"] = args.lambda_scale
+    if args.lambda_scale != 1.0:
+        print(f"[lambda-scale] Physics-loss weights multiplied by {args.lambda_scale} (sensitivity run).", flush=True)
     globals()["MENDOTA_SOURCE"] = args.mendota_source
     if args.lookback is not None:
         if not 2 <= args.lookback <= 60:
