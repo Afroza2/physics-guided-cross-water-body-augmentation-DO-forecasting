@@ -282,6 +282,14 @@ NEONY = ' --extra-targets LIRO24,PRPO24,LIRO25,PRPO25 --only-targets LIRO24,PRPO
 ARMS['C_satcap_neonyr_imp0'] = ARMS['C_satcap'] + POOL2 + NEONY + IMP
 BATCH_NEONY = ['C_satcap_neonyr_imp0']
 NEONY_OUT = REPO / 'results' / 'v3_rerun' / 'neon_years_v1' / 'gpu'
+# 2026-12-11: NEON limited-data regimes missing vs the other targets (20 %, last 30 days), 2023 test year (data/neon_v1).
+BATCH_NEONLOW = []
+for _k in ('T20', 'hist30'):
+    ARMS[f'C_{_k}_neon_imp0'] = ARMS[f'C_{_k}'] + POOL2 + NEON + IMP
+    ARMS[f'ta_{_k}_neon_imp0'] = ARMS[f'C_{_k}'] + POOL2 + TA + NEON + IMP
+    REF[f'ta_{_k}_neon_imp0'] = f'C_{_k}_neon_imp0'
+    BATCH_NEONLOW += [f'C_{_k}_neon_imp0', f'ta_{_k}_neon_imp0']
+NEONLOW_OUT = REPO / 'results' / 'v3_rerun' / 'neon_low_v1' / 'gpu'
 BATCH_2026_11_10B = ['B_balanced', 'B_balanced_no_transfer']
 BATCH_2026_11_10C = ['C_satcap', 'S_fd_only']
 BATCH_2026_11_10D = ['C_no_transfer', 'C_T60', 'C_T60_no_transfer', 'C_T20', 'C_T20_no_transfer', 'C_T05', 'C_T05_no_transfer']
@@ -406,7 +414,7 @@ def summarize():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--arms', nargs='+', default=list(ARMS), choices=list(ARMS))
-    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr'],
+    ap.add_argument('--batch', choices=['2026-11-10', '2026-11-10b', '2026-11-10c', '2026-11-10d', '2026-11-20', 'msaug', 'coldstart', 'lowdata', 'spatial', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr', 'neonlow'],
                     help='run a named batch of arms instead of --arms')
     ap.add_argument('--best-aug', choices=BATCH_MSAUG, help='--batch coldstart: augmentation arm to cross with the cold-start settings')
     ap.add_argument('--jobs', type=int, default=3, help='runs at once on the GPU')
@@ -417,16 +425,16 @@ def main():
         if not args.best_aug:
             sys.exit('--batch coldstart needs --best-aug <arm>')
         BATCH_COLDSTART[:] = add_coldstart_arms(args.best_aug)
-    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr'):
-        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT, 'imp0': IMP0_OUT, 'cahaba0': FINAL_OUT, 'rest0': FINAL_OUT, 'lam0': FINAL_OUT, 'fixneon': FIX_OUT, 'neonyr': NEONY_OUT}.get(args.batch, MSAUG_OUT)
+    if args.batch in ('msaug', 'coldstart', 'lowdata', 'pool2', 'har', 'loto', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr', 'neonlow'):
+        OUT = {'pool2': POOL2_OUT, 'har': HAR_OUT, 'loto': LOTO_OUT, 'cahaba': CAHABA_OUT, 'algo': ALGO_OUT, 'imp0': IMP0_OUT, 'cahaba0': FINAL_OUT, 'rest0': FINAL_OUT, 'lam0': FINAL_OUT, 'fixneon': FIX_OUT, 'neonyr': NEONY_OUT, 'neonlow': NEONLOW_OUT}.get(args.batch, MSAUG_OUT)
         extra = ['model_v3/msaug.py', 'model_v3/haraug.py', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
         if args.batch in ('loto', 'rest0'):
             extra += [f'data/pretrain_pool_v2_{t}/harmonized/_descriptors.csv' for t in ('nolake', 'noriver')]
-        if args.batch in ('pool2', 'har', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr'):
+        if args.batch in ('pool2', 'har', 'cahaba', 'algo', 'imp0', 'cahaba0', 'rest0', 'lam0', 'fixneon', 'neonyr', 'neonlow'):
             extra += ['data/pretrain_pool_v2_rivers/harmonized/_descriptors.csv']
         if args.batch in ('cahaba', 'algo', 'cahaba0', 'fixneon'):
             extra += ['data/cahaba_v2/Cahaba_wq_v3.csv']
-        if args.batch == 'fixneon':
+        if args.batch in ('fixneon', 'neonlow'):
             extra += ['data/neon_v1/LIRO_wq.csv', 'data/neon_v1/PRPO_wq.csv']
         if args.batch == 'neonyr':
             extra += [f'data/{v}/{s}_wq.csv' for v in ('neon_v2', 'neon_v3') for s in ('LIRO', 'PRPO')]
@@ -456,7 +464,7 @@ def main():
         print('GPU:', gpu)
         arms = {'2026-11-10': BATCH_2026_11_10, '2026-11-10b': BATCH_2026_11_10B, '2026-11-10c': BATCH_2026_11_10C, '2026-11-10d': BATCH_2026_11_10D,
                 '2026-11-20': BATCH_2026_11_20, 'msaug': BATCH_MSAUG, 'coldstart': BATCH_COLDSTART,
-                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO, 'imp0': BATCH_IMP0, 'cahaba0': BATCH_CAH0, 'rest0': BATCH_REST0, 'lam0': BATCH_LAM0, 'fixneon': BATCH_FIX, 'neonyr': BATCH_NEONY}[args.batch] if args.batch else args.arms
+                'lowdata': BATCH_LOWDATA, 'spatial': BATCH_SPATIAL, 'pool2': BATCH_POOL2, 'har': BATCH_HAR, 'loto': BATCH_LOTO, 'cahaba': BATCH_CAHABA, 'algo': BATCH_ALGO, 'imp0': BATCH_IMP0, 'cahaba0': BATCH_CAH0, 'rest0': BATCH_REST0, 'lam0': BATCH_LAM0, 'fixneon': BATCH_FIX, 'neonyr': BATCH_NEONY, 'neonlow': BATCH_NEONLOW}[args.batch] if args.batch else args.arms
         if 'A_control' in arms:   # control finishes before any arm starts
             arms = [a for a in arms if a != 'A_control']
             with ThreadPoolExecutor(args.jobs) as ex:
