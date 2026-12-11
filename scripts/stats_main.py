@@ -26,25 +26,25 @@ from compare_pgstnn_algo import CELLS, KEY, PG_SEEDS, PGSTNN, PISTNN, SEEDS, rea
 
 OUT = REPO / 'results/stats_main'
 B, BLOCK, RNG = 2000, 14, 0
-STATS = ['n', 'so', 'soo', 'sp', 'spp', 'sop', 'see']
+STATS = ['n', 'so', 'soo', 'sp', 'spp', 'sop', 'see', 'sae']  # sae (sum |error|, for MAE) added 2026-12-11
 
 
 def day_sums(df):
     """df: forecast_day, do_obs, do_pred -> per-day sufficient statistics (index = sorted day)."""
     o, p = df.do_obs.to_numpy(float), df.do_pred.to_numpy(float)
     t = pd.DataFrame({'d': df.forecast_day.to_numpy(), 'n': 1.0, 'so': o, 'soo': o * o, 'sp': p, 'spp': p * p,
-                      'sop': o * p, 'see': (p - o) ** 2})
+                      'sop': o * p, 'see': (p - o) ** 2, 'sae': np.abs(p - o)})
     return t.groupby('d')[STATS].sum()
 
 
 def metrics(S):
     """S: (..., 7) summed stats -> dict of arrays RMSE, R2, KGE."""
-    n, so, soo, sp, spp, sop, see = np.moveaxis(S, -1, 0)
+    n, so, soo, sp, spp, sop, see, sae = np.moveaxis(S, -1, 0)
     mo, mp = so / n, sp / n
     vo, vp = soo / n - mo ** 2, spp / n - mp ** 2
     r = (sop / n - mo * mp) / np.sqrt(vo * vp)
     kge = 1 - np.sqrt((r - 1) ** 2 + (np.sqrt(vp / vo) - 1) ** 2 + (mp / mo - 1) ** 2)
-    return {'RMSE': np.sqrt(see / n), 'NSE': 1 - see / (n * vo), 'KGE': kge, 'R2': r ** 2}  # R2 = squared Pearson r (added 2026-12-11)
+    return {'RMSE': np.sqrt(see / n), 'NSE': 1 - see / (n * vo), 'KGE': kge, 'R2': r ** 2, 'MAE': sae / n}  # R2 = squared Pearson r (added 2026-12-11)
 
 
 def block_indices(ndays, rng):
@@ -67,7 +67,7 @@ def compare(label, a_name, a_frames, b_name, b_frames, rng, ref_rmse=None):
     pa, pb = metrics(A.sum(1)), metrics(Bm.sum(1))            # point: per seed on all cells
     ma, mb = metrics(Ab), metrics(Bb)
     rows = []
-    for m in ['RMSE', 'NSE', 'KGE', 'R2']:
+    for m in ['RMSE', 'NSE', 'KGE', 'R2', 'MAE']:
         da, db = ma[m].mean(0), mb[m].mean(0)                  # mean over seeds, per resample
         d = da - db
         p = min(1.0, 2 * min((d <= 0).mean(), (d >= 0).mean()))

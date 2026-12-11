@@ -52,7 +52,7 @@ for a in arms:
         for h in sorted(set(fa[0].H)):
             ma, sa = stats(fa, h); mr, sr = stats(fr, h)
             r = dict(arm=a, ref=ref, ref_dir=str(dref.relative_to(REPO)), target=t, H=h)
-            for k in ['RMSE', 'R2', 'NSE', 'KGE']:
+            for k in ['RMSE', 'MAE', 'R2', 'NSE', 'KGE']:
                 r[f'{k}_ref'] = round(mr[k], 3); r[f'{k}_arm'] = round(ma[k], 3)
                 r[f'{k}_sd_ref'] = round(sr[k], 3); r[f'{k}_sd_arm'] = round(sa[k], 3)
             g = mr['RMSE'] - ma['RMSE']
