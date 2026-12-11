@@ -44,7 +44,7 @@ def metrics(S):
     vo, vp = soo / n - mo ** 2, spp / n - mp ** 2
     r = (sop / n - mo * mp) / np.sqrt(vo * vp)
     kge = 1 - np.sqrt((r - 1) ** 2 + (np.sqrt(vp / vo) - 1) ** 2 + (mp / mo - 1) ** 2)
-    return {'RMSE': np.sqrt(see / n), 'R2_NSE': 1 - see / (n * vo), 'KGE': kge}
+    return {'RMSE': np.sqrt(see / n), 'R2_NSE': 1 - see / (n * vo), 'KGE': kge, 'R2': r ** 2}  # R2 = squared Pearson r (added 2026-12-11)
 
 
 def block_indices(ndays, rng):
@@ -67,7 +67,7 @@ def compare(label, a_name, a_frames, b_name, b_frames, rng, ref_rmse=None):
     pa, pb = metrics(A.sum(1)), metrics(Bm.sum(1))            # point: per seed on all cells
     ma, mb = metrics(Ab), metrics(Bb)
     rows = []
-    for m in ['RMSE', 'R2_NSE', 'KGE']:
+    for m in ['RMSE', 'R2_NSE', 'KGE', 'R2']:
         da, db = ma[m].mean(0), mb[m].mean(0)                  # mean over seeds, per resample
         d = da - db
         p = min(1.0, 2 * min((d <= 0).mean(), (d >= 0).mean()))
