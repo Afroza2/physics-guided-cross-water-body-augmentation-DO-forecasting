@@ -29,6 +29,7 @@ from compare_pgstnn_algo import CELLS, KEY, PGSTNN, read_pistnn  # noqa: E402
 OUT = REPO / 'results/stats_imp0'
 IMP0 = REPO / 'results/v3_rerun/imp0_v1/gpu/preds'
 FINAL = REPO / 'results/v3_rerun/final_imp0/gpu/preds'
+FIX = REPO / 'results/v3_rerun/fix_neon_v1/gpu/preds'  # Cahaba ta_ arms rerun with river body-type fix (TARGET_BODY_FALLBACK, commit 7b1a670)
 OHIO_NO_TRAIN = '3145483'
 
 
@@ -79,7 +80,7 @@ def main():
                 sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
                 rows += compare(f'T5 {t} | {lab} | H{h}', 'aug ON', sel(a_on), 'aug OFF', sel(a_off), rng)
     for reg, lab in [('satcap', 'All training data'), ('T20', '20 %')]:
-        a_on = load(FINAL, f'ta_{reg}_cahaba_setA_imp0', 'Cahaba')
+        a_on = load(FIX, f'ta_{reg}_cahaba_setA_imp0_bf', 'Cahaba')
         a_off = load(FINAL, f'C_{reg}_cahaba_setA_imp0', 'Cahaba')
         for h in [7, 14]:
             sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731

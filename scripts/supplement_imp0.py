@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts')); sys.path.insert(0, str(REPO))
 sys.argv = sys.argv[:1]
 import journal_update_dec4 as J  # noqa
-from stats_imp0 import FINAL, IMP0, load  # noqa
+from stats_imp0 import FINAL, FIX, IMP0, load  # noqa
 from compare_pgstnn_algo import CELLS, KEY, read_pistnn  # noqa
 from stats_main import pistnn_frames  # noqa
 from compare_pgstnn_algo import SEEDS  # noqa
@@ -22,7 +22,7 @@ SEEDS_ORDER = None
 c0 = read_pistnn(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
 main = {'GA': [f.assign(seed=s) for f, s in zip(pistnn_frames(IMP0 / 'abl_ta_satcap_pool2_imp0_s{s}_GA.csv', c0), SEEDS)],
         'Ohio': load(IMP0, 'ta_satcap_pool2_imp0', 'Ohio'),
-        'Cahaba setA': load(FINAL, 'ta_satcap_cahaba_setA_imp0', 'Cahaba'),
+        'Cahaba setA': load(FIX, 'ta_satcap_cahaba_setA_imp0_bf', 'Cahaba'),
         'Mendota LakeBeD': load(FINAL, 'ta_satcap_lakebed_imp0', 'Mendota')}
 # S1
 rows = []
