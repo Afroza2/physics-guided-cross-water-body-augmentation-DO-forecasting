@@ -15,7 +15,9 @@ targets file (data/external/neon_challenge_live_2026-12-11/aquatics-targets.csv.
 (2) models cover different subsets of days, so the lowest raw RMSE favours models with easy days. The strongest
 competitor per site x H is the model with the largest (our RMSE - its RMSE) on the SAME cells, among models with
 >= MIN_N shared cells. Bootstrap = stats_main.compare (block 14 d, B=2000, rng seed 0).
-Out: results/neon_benchmark_v1/multiyear_{table,bootstrap_vs_best,by_year}.csv
+Out: results/neon_benchmark_v1/multiyear_{table,bootstrap_vs_best,by_year,reference}.csv
+Reference rows: challenge climatology (point = mean) and persistenceRW (point = MEDIAN: its ensemble mean is broken by
+runaway random-walk members, up to 341 mg/L on PRPO; see project-memory/STATUS_2026-12-11.md).
 """
 import sys
 from pathlib import Path
@@ -63,13 +65,23 @@ def main():
     win = o.groupby(['year', 'site_id']).issue.agg(['min', 'max'])
     print('[NEON 3y] our test issue-day windows:\n', win)
     z, lv = load_challenge(), live()
+    # load_challenge keeps only 'mean'; add the Zenodo 'median' (needed for persistenceRW) by exact row key
+    zm = pd.read_parquet(ROOT / 'data/external/neon_challenge_2023_zenodo11087208/scores/model_id=persistenceRW',
+                         columns=['reference_datetime', 'site_id', 'datetime', 'variable', 'median'])
+    zm = zm[(zm.variable == 'oxygen') & zm.site_id.isin(SITES)].copy()
+    zm['issue'] = pd.to_datetime(zm.reference_datetime).dt.tz_localize(None).dt.normalize()
+    zm['H'] = (pd.to_datetime(zm.datetime).dt.tz_localize(None).dt.normalize() - zm.issue).dt.days
+    zm = zm.drop_duplicates(['site_id', 'issue', 'H'], keep='last')[['site_id', 'issue', 'H', 'median']]
+    zm['model_id'] = 'persistenceRW'
+    z = z.merge(zm, on=['model_id', 'site_id', 'issue', 'H'], how='left')
     parts = []
     for yr, src in [(2023, z), (2024, lv), (2025, lv)]:
         for site in SITES:
             lo, hi = win.loc[(yr, site)]
             x = src[(src.site_id == site) & (src.issue >= lo) & (src.issue <= hi)].copy()
             x['year'] = yr
-            parts.append(x[['model_id', 'year'] + KEY + ['observation', 'mean']])
+            x['median'] = x['median'] if 'median' in x else np.nan
+            parts.append(x[['model_id', 'year'] + KEY + ['observation', 'mean', 'median']])
     c = pd.concat(parts, ignore_index=True)
     tg = pd.read_csv(ROOT / 'data/external/neon_challenge_live_2026-12-11/aquatics-targets.csv.gz')
     tg = tg[tg.site_id.isin(SITES) & (tg.variable == 'oxygen')].dropna(subset=['observation'])
@@ -125,6 +137,14 @@ def main():
         print(f'[NEON 3y] {site} H={H}d: best {x.B} ({x.years}, N={x.N_cells}) RMSE {x.B_point:.3f} vs ours {x.A_point:.3f}; '
               f'dRMSE {x.diff_point:+.3f} [{x.diff_lo:+.3f}, {x.diff_hi:+.3f}] p={x.p_boot:.4f}; '
               f'ours beats {int(g.beaten.sum())}/{len(g)} models')
+
+    ref = []
+    for m, col, lab in [('climatology', 'mean', 'challenge climatology'), ('persistenceRW', 'median', 'challenge persistence (median)')]:
+        for (site, H), g in c[c.model_id == m].groupby(['site_id', 'H']):
+            g = g.assign(mean=g[col])
+            ref.append(dict(reference=lab, site=site, H=H, **score(g)))
+    pd.DataFrame(ref).to_csv(OUT / 'multiyear_reference.csv', index=False, float_format='%.6f')
+    print('[NEON 3y] reference rows written:', len(ref))
 
 
 if __name__ == '__main__':
