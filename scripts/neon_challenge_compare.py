@@ -8,7 +8,9 @@ arms are computed on exactly that shared cell set (our arms: per seed, then mean
 Challenge point forecast = the 'mean' column, observation = the challenge 'observation' column
 (also checked against our do_obs).
 
-Out: results/neon_benchmark_v1/{neon_compare_long.csv, neon_compare_table.csv, obs_agreement.csv}
+Out: results/neon_benchmark_v1/{neon_compare_long.csv, neon_compare_table.csv, obs_agreement.csv, neon_bootstrap_vs_best.csv}
+Bootstrap vs the best challenge model per site x H: stats_main.compare (moving-block, block 14 d, B=2000,
+rng seed 0, paired days, metric = mean over our 5 seeds per resample); A = ours C_satcap, B = challenge model.
 """
 from pathlib import Path
 import numpy as np
@@ -117,6 +119,30 @@ def main():
         print(f"[NEON] {site} H={H}d: best challenge {best.challenge_model} RMSE={best.ch_RMSE:.3f} "
               f"(N={best.N}) vs ours C_satcap {best.ours_C_satcap_RMSE:.3f}+-{best.ours_C_satcap_RMSE_sd:.3f} "
               f"on same cells; ours beats {int(g.ours_C_beats_RMSE.sum())}/{len(g)} models (mean+sd < theirs)")
+
+    bootstrap(c, o, T)
+
+
+def bootstrap(c, o, T):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from stats_main import RNG, compare
+    rng = np.random.default_rng(RNG)
+    key = ["site_id", "issue", "H"]
+    rows = []
+    best = T.sort_values("ch_RMSE").groupby(["site", "H"]).head(1).sort_values(["site", "H"])
+    for _, b in best.iterrows():
+        cells = c[(c.model_id == b.challenge_model) & (c.site_id == b.site) & (c.H == b.H)][key + ["observation", "mean"]]
+        A = []
+        for s in SEEDS:
+            j = o[(o.arm == "ours_C_satcap") & (o.seed == s)].merge(cells, on=key)
+            A.append(pd.DataFrame({"forecast_day": j.issue, "do_obs": j.observation, "do_pred": j.do_pred}))
+        Bf = [pd.DataFrame({"forecast_day": cells.issue, "do_obs": cells.observation, "do_pred": cells["mean"]})]
+        rows += compare(f"NEON {b.site} H{b.H}", "ours C_satcap", A, b.challenge_model, Bf, rng)
+    R = pd.DataFrame(rows)
+    R.to_csv(OUT / "neon_bootstrap_vs_best.csv", index=False, float_format="%.6f")
+    for _, x in R[R.metric == "RMSE"].iterrows():
+        print(f"[NEON boot] {x.comparison} vs {x.B}: dRMSE {x.diff_point:+.3f} [{x.diff_lo:+.3f}, {x.diff_hi:+.3f}] p={x.p_boot:.4f}")
 
 
 if __name__ == "__main__":
