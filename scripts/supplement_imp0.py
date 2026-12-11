@@ -12,7 +12,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts')); sys.path.insert(0, str(REPO))
 sys.argv = sys.argv[:1]
 import journal_update_dec4 as J  # noqa
-from stats_imp0 import FINAL, FIX, IMP0, load  # noqa
+from stats_imp0 import FINAL, FIX, IMP0, NEONLOW, load  # noqa
+ALLT = REPO / 'results/v3_rerun/alltargets_v1/gpu/preds'  # Cahaba 5 %/30 d (2026-12-11)
 from compare_pgstnn_algo import CELLS, KEY, read_pistnn  # noqa
 from stats_main import pistnn_frames  # noqa
 from compare_pgstnn_algo import SEEDS  # noqa
@@ -23,7 +24,8 @@ c0 = read_pistnn(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
 main = {'GA': [f.assign(seed=s) for f, s in zip(pistnn_frames(IMP0 / 'abl_ta_satcap_pool2_imp0_s{s}_GA.csv', c0), SEEDS)],
         'Ohio': load(IMP0, 'ta_satcap_pool2_imp0', 'Ohio'),
         'Cahaba setA': load(FIX, 'ta_satcap_cahaba_setA_imp0_bf', 'Cahaba'),
-        'Mendota LakeBeD': load(FINAL, 'ta_satcap_lakebed_imp0', 'Mendota')}
+        'Mendota LakeBeD': load(FINAL, 'ta_satcap_lakebed_imp0', 'Mendota'),
+        'LIRO': load(FIX, 'ta_satcap_neon_imp0', 'LIRO'), 'PRPO': load(FIX, 'ta_satcap_neon_imp0', 'PRPO')}  # NEON 2023 test year
 # S1
 rows = []
 for t, fr in main.items():
@@ -35,9 +37,16 @@ s1 = pd.DataFrame(rows); s1.to_csv(OUT / 'S1_seeds_main.csv', index=False, float
 # S2
 rows = []
 for reg in ['T20', 'T05', 'hist30']:
-    for t in ['GA', 'Ohio', 'Mendota']:
+    for t in ['GA', 'Ohio', 'Mendota', 'Cahaba', 'LIRO', 'PRPO']:
         for arm, lab in [('C', 'without'), ('ta', 'with')]:
-            try: fr = load(IMP0, f'{arm}_{reg}_pool2_imp0', t)
+            if t == 'Cahaba':   # set A; T20 from final_imp0 / fix_neon_v1, T05 and hist30 from alltargets_v1
+                if arm == 'C': d_, a_ = (FINAL if reg == 'T20' else ALLT), f'C_{reg}_cahaba_setA_imp0'
+                else: d_, a_ = (FIX if reg == 'T20' else ALLT), f'ta_{reg}_cahaba_setA_imp0_bf'
+            elif t in ('LIRO', 'PRPO'):
+                d_, a_ = (FIX if reg == 'T05' else NEONLOW), f'{arm}_{reg}_neon_imp0'
+            else:
+                d_, a_ = IMP0, f'{arm}_{reg}_pool2_imp0'
+            try: fr = load(d_, a_, t)
             except AssertionError: continue
             for h in J.HS:
                 m = pd.DataFrame([J.met(f[f.H == h].do_obs, f[f.H == h].do_pred) for f in fr])
@@ -56,6 +65,8 @@ temps = {'GA': tp(pd.read_csv(dd / 'all_wq_v3/GA_stations_daily_wq_v3.csv', dtyp
          'Cahaba setA': tp(pd.read_csv(dd / 'cahaba_v2/Cahaba_wq_v3.csv', dtype={'station_id': str}), 'station_id', 'datetime', 'temp')}
 me = pd.read_csv(dd / 'all_wq_v3/ME_HF_wq_v3.csv', low_memory=False, usecols=['datetime', 'temp'])
 me['station'] = 'SITE0'; temps['Mendota LakeBeD'] = tp(me, 'station', 'datetime', 'temp')
+for _s in ('LIRO', 'PRPO'):
+    _n = pd.read_csv(dd / f'neon_v1/{_s}_wq.csv'); _n['station'] = 'SITE0'; temps[_s] = tp(_n, 'station', 'datetime', 'temp')
 rows3, rows4 = [], []
 for t, fr in main.items():
     for f in fr:
