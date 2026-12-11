@@ -29,6 +29,7 @@ from compare_pgstnn_algo import CELLS, KEY, PGSTNN, read_pistnn  # noqa: E402
 OUT = REPO / 'results/stats_imp0'
 IMP0 = REPO / 'results/v3_rerun/imp0_v1/gpu/preds'
 FINAL = REPO / 'results/v3_rerun/final_imp0/gpu/preds'
+NEONLOW = REPO / 'results/v3_rerun/neon_low_v1/gpu/preds'  # NEON LIRO/PRPO at 20 % and last 30 d (2026-12-11)
 FIX = REPO / 'results/v3_rerun/fix_neon_v1/gpu/preds'  # Cahaba ta_ arms rerun with river body-type fix (TARGET_BODY_FALLBACK, commit 7b1a670)
 OHIO_NO_TRAIN = '3145483'
 
@@ -85,6 +86,13 @@ def main():
         for h in [7, 14]:
             sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
             rows += compare(f'T5 Cahaba setA | {lab} | H{h}', 'aug ON', sel(a_on), 'aug OFF', sel(a_off), rng)
+    for t in ['LIRO', 'PRPO']:   # NEON, 2023 test year (added 2026-12-11)
+        for reg, lab in regimes:
+            nd = FIX if reg in ('satcap', 'T05') else NEONLOW
+            a_on, a_off = load(nd, f'ta_{reg}_neon_imp0', t), load(nd, f'C_{reg}_neon_imp0', t)
+            for h in [7, 14]:
+                sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
+                rows += compare(f'T5 {t} | {lab} | H{h}', 'aug ON', sel(a_on), 'aug OFF', sel(a_off), rng)
 
     r = pd.DataFrame(rows)
     r.to_csv(OUT / 'stats_imp0.csv', index=False)
