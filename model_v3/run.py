@@ -585,27 +585,31 @@ def load_cahaba(dd):
     return df, "station_id", "cahaba"
 
 
-def _load_neon(site):
+def _load_neon(site, ver="neon_v1"):
     """NEON Forecasting Challenge lake (data/neon_v1/<site>_wq.csv, data_build/build_neon_v1.py): daily mean surface
     DO and water temperature, one site (S=1). Other dynamic channels absent (NaN), as for Mendota's buoy-only file."""
     def _f(dd):
-        df = D.parse_datetime(pd.read_csv(REPO_ROOT / "data" / "neon_v1" / f"{site}_wq.csv"))
+        df = D.parse_datetime(pd.read_csv(REPO_ROOT / "data" / ver / f"{site}_wq.csv"))
         for c in D.DYN_COLS:
             if c not in df.columns:
                 df[c] = np.nan
         df = df.sort_values("datetime").reset_index(drop=True)
         print(f"  [neon] {site}: {int(df['do'].notna().sum())} DO days, {df['datetime'].min().date()} .. "
-              f"{df['datetime'].max().date()} (NEON challenge targets, Zenodo 11087208)")
+              f"{df['datetime'].max().date()} (NEON challenge targets, data/{ver})")
         return df, None, None
     return _f
 
 
 TARGET_LOADERS = {"Mendota": load_mendota, "Tolo": load_tolo, "GA": load_ga, "Ohio": load_ohio, "Cahaba": load_cahaba,
-                  "LIRO": _load_neon("LIRO"), "PRPO": _load_neon("PRPO")}
+                  "LIRO": _load_neon("LIRO"), "PRPO": _load_neon("PRPO"),
+                  # later test years (data_build/build_neon_v2v3.py): same lakes, file cut so the test year is 2024 / 2025
+                  "LIRO24": _load_neon("LIRO", "neon_v2"), "PRPO24": _load_neon("PRPO", "neon_v2"),
+                  "LIRO25": _load_neon("LIRO", "neon_v3"), "PRPO25": _load_neon("PRPO", "neon_v3")}
 # Body type for targets that have no row in site_descriptors_v3 (added 2026-12-11). Used ONLY by --target-aug to pick
 # the donor cell; edge features keep their previous behaviour. Before this, Cahaba resolved to '' and target-aug drew
 # from the all-pool cell (project-memory/STATUS_2026-12-10.md, "DEFECT: Cahaba body type unresolved").
-TARGET_BODY_FALLBACK = {"Cahaba": "river", "LIRO": "lake", "PRPO": "lake"}
+TARGET_BODY_FALLBACK = {"Cahaba": "river", "LIRO": "lake", "PRPO": "lake",
+                        "LIRO24": "lake", "PRPO24": "lake", "LIRO25": "lake", "PRPO25": "lake"}
 TARGET_COND_ID = {
     "Mendota": lambda station: "ME",
     "Tolo": lambda station: f"Tolo_{station}",
@@ -614,6 +618,8 @@ TARGET_COND_ID = {
     "Cahaba": lambda station: f"CA_{station}",
     "LIRO": lambda station: "NE_LIRO",
     "PRPO": lambda station: "NE_PRPO",
+    "LIRO24": lambda station: "NE_LIRO", "PRPO24": lambda station: "NE_PRPO",
+    "LIRO25": lambda station: "NE_LIRO", "PRPO25": lambda station: "NE_PRPO",
 }
 
 

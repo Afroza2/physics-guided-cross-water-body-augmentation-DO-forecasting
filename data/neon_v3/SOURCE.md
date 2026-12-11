@@ -1,0 +1,2 @@
+# data/neon_v3 (built 2026-12-11 by data_build/build_neon_v2v3.py)
+Source: live NEON challenge targets aquatics-targets.csv.gz from the EFI OSN bucket (md5 75d5c4b384c7cb237c32623249129069), saved in data/external/neon_challenge_live_2026-12-11/. Cut: 2025-11-30, so run.py's last-365-day test year is 2025. Same layout as data/neon_v1; values unchanged; matches v1 on shared days within 1e-4 mg/L. Used as run.py targets LIRO25/PRPO25.
