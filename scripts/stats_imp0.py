@@ -67,8 +67,8 @@ def main():
         m = pd.DataFrame([{k: float(v) for k, v in metrics(day_sums(f).to_numpy().sum(0)).items()} |
                           {'MAE': float((f.do_pred - f.do_obs).abs().mean()), 'N': len(f)} for f in fr])
         per_h.append({'H': h, 'N_cells': int(m.N.iloc[0])} |
-                     {f'{k}_mean': round(m[k].mean(), 3) for k in ['RMSE', 'MAE', 'R2_NSE', 'KGE']} |
-                     {f'{k}_sd': round(m[k].std(ddof=1), 3) for k in ['RMSE', 'R2_NSE']})
+                     {f'{k}_mean': round(m[k].mean(), 3) for k in ['RMSE', 'MAE', 'NSE', 'KGE']} |
+                     {f'{k}_sd': round(m[k].std(ddof=1), 3) for k in ['RMSE', 'NSE']})
     pd.DataFrame(per_h).to_csv(OUT / 'mendota_lakebed_by_h.csv', index=False)
 
     regimes = [('satcap', 'All training data'), ('hist30', 'Last 30 days only'), ('T20', '20 %'), ('T05', '5 %')]
