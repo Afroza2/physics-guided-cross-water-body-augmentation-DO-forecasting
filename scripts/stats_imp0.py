@@ -30,6 +30,7 @@ OUT = REPO / 'results/stats_imp0'
 IMP0 = REPO / 'results/v3_rerun/imp0_v1/gpu/preds'
 FINAL = REPO / 'results/v3_rerun/final_imp0/gpu/preds'
 NEONLOW = REPO / 'results/v3_rerun/neon_low_v1/gpu/preds'  # NEON LIRO/PRPO at 20 % and last 30 d (2026-12-11)
+ALLT = REPO / 'results/v3_rerun/alltargets_v1/gpu/preds'  # Cahaba T05/hist30 + ablations for Cahaba/LIRO/PRPO (batch allt, commit 6480514)
 FIX = REPO / 'results/v3_rerun/fix_neon_v1/gpu/preds'  # Cahaba ta_ arms rerun with river body-type fix (TARGET_BODY_FALLBACK, commit 7b1a670)
 OHIO_NO_TRAIN = '3145483'
 
@@ -94,6 +95,12 @@ def main():
                 sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
                 rows += compare(f'T5 {t} | {lab} | H{h}', 'aug ON', sel(a_on), 'aug OFF', sel(a_off), rng)
 
+    for reg, lab in [('hist30', 'Last 30 days only'), ('T05', '5 %')]:   # allt batch; placed LAST so earlier rows keep their bootstrap RNG draws
+        a_on = load(ALLT, f'ta_{reg}_cahaba_setA_imp0_bf', 'Cahaba')
+        a_off = load(ALLT, f'C_{reg}_cahaba_setA_imp0', 'Cahaba')
+        for h in [7, 14]:
+            sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
+            rows += compare(f'T5 Cahaba setA | {lab} | H{h}', 'aug ON', sel(a_on), 'aug OFF', sel(a_off), rng)
     r = pd.DataFrame(rows)
     r.to_csv(OUT / 'stats_imp0.csv', index=False)
     f = lambda v: f'{v:.3f}'  # noqa: E731
