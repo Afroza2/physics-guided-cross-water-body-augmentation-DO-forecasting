@@ -45,7 +45,7 @@ LF_DIR   = LAKEBED / "LowFrequency"
 HF_DIR   = LAKEBED / "HighFrequency"
 LAKE_INFO_CSV = SRC_BASE / "knb-lter-ntl.435.1" / "Lake_Info.csv"
 
-REPO = Path(".")
+REPO = Path(__file__).resolve().parents[1]
 V1_DIR = REPO / "data" / "all_wq_v1"
 V3_DIR = REPO / "data" / "all_wq_v3"
 V3_DIR.mkdir(parents=True, exist_ok=True)

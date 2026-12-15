@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-REPO = Path(".")
+REPO = Path(__file__).resolve().parents[1]
 V3_DIR = REPO / "data" / "all_wq_v3"
 AUDIT_DIR = REPO / "results" / "dataset_audit"
 AUDIT_DIR.mkdir(parents=True, exist_ok=True)

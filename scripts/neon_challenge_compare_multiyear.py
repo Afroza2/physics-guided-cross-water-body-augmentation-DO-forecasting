@@ -19,7 +19,7 @@ Out: results/neon_benchmark_v1/multiyear_{table,bootstrap_vs_best,by_year,refere
 Reference rows: challenge climatology (point = mean) and persistenceRW (point = MEDIAN: its ensemble mean is broken by
 runaway random-walk members, up to 341 mg/L on PRPO; see project-memory/STATUS_2026-12-11.md).
 """
-import sys
+import os, sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -35,6 +35,14 @@ SRC = {2023: (ROOT / 'results/v3_rerun/fix_neon_v1/gpu/preds', 'abl_C_satcap_neo
        2024: (ROOT / 'results/v3_rerun/neon_years_v1/gpu/preds', 'abl_C_satcap_neonyr_imp0', '24'),
        2025: (ROOT / 'results/v3_rerun/neon_years_v1/gpu/preds', 'abl_C_satcap_neonyr_imp0', '25')}
 MIN_N = 30
+# Optional (2026-12-15): NEON_ARM=<arm> scores another 2023 arm (e.g. ta_T05_neon_imp0 = 5 % data) against the same
+# challenge cells; outputs go to results/neon_benchmark_v1/arm_<arm>/. Default (unset) = unchanged behaviour.
+if os.environ.get('NEON_ARM'):
+    _a = os.environ['NEON_ARM']
+    _d = 'fix_neon_v1' if ('satcap' in _a or 'T05' in _a) else 'neon_low_v1'
+    SRC = {2023: (ROOT / f'results/v3_rerun/{_d}/gpu/preds', f'abl_{_a}', '')}
+    OUT = OUT / f'arm_{_a}'
+    OUT.mkdir(parents=True, exist_ok=True)
 M = ['RMSE', 'MAE', 'R2', 'NSE', 'KGE']
 KEY = ['site_id', 'issue', 'H']
 
@@ -75,7 +83,7 @@ def main():
     zm['model_id'] = 'persistenceRW'
     z = z.merge(zm, on=['model_id', 'site_id', 'issue', 'H'], how='left')
     parts = []
-    for yr, src in [(2023, z), (2024, lv), (2025, lv)]:
+    for yr, src in [(y, z if y == 2023 else lv) for y in SRC]:
         for site in SITES:
             lo, hi = win.loc[(yr, site)]
             x = src[(src.site_id == site) & (src.issue >= lo) & (src.issue <= hi)].copy()

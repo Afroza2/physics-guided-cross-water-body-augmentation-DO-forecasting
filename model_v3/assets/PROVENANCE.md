@@ -4,25 +4,8 @@ Portable, repo-relative edge-feature assets for the target water bodies. Copied
 into the repo (2026-08-24) so the code is OS-independent and survives `git pull`
 to the lab PC (the OS-independence hard rule). No absolute platform paths.
 
-## GA_link_mtx_phy.xlsx
-- **What:** the directed river graph for the 24 Georgia stations. 24×24 matrix
-  indexed/columned by the 24 GA station ids (including 23362095). 29 finite
-  (non-blank) cells = the 29 genuine one-way channel links; every link is present
-  in ONE direction only (i→j finite while j→i blank) — that one-way pattern is the
-  upstream/downstream signal. Cell values are along-channel distance in **metres**
-  (converted to km in `build_edge_features_ga`).
-- **Attribution (to confirm with the user):** this file is from the **PGSTNN
-  authors' code files**; the station **location info was extracted by this
-  project's team**. It is neither wholly the authors' derived product nor wholly
-  ours — both roles apply. (Please confirm the exact wording before publication.)
-- **Source copied from (byte-identical `cp`, original untouched):**
-  `../../PGSTNNcode_and_data/PGSTNNcode&data/link_mtx_phy.xlsx`
-  (a second identical copy also exists under that tree's
-  `River monitoring data/pre-processed data/`). Verify: `cmp` the two files.
-- **Used by:** `model_v3/data.py::build_edge_features_ga` via
-  `data.link_mtx_path("GA")` → this file. When it loads and covers the roster, GA
-  edge status is `"directed"` and channels 1/2 (connected/direction) carry real
-  flow; on-link distances come from this matrix (haversine elsewhere).
+## GA_link_mtx_phy.xlsx (not included)
+- The directed river graph for the 24 Georgia stations comes from the PGSTNN authors' code files and is not redistributed here. Obtain it from the PGSTNN authors and place it at `model_v3/assets/GA_link_mtx_phy.xlsx` to run the Georgia experiments.
 
 ## Absent legacy assets (documented, not required)
 `GA_station_flowpath_COMID_final.xlsx` and
