@@ -4,13 +4,13 @@ audit_pretrain_datasets_v1.py
 Dataset-property audit of the 20 LakeBeD-US-sourced pretraining lakes used
 by scripts/run_ablation_seeds.py (the BUCKETS dict), operating on the
 PORTABLE all_wq_v1/ CSVs — i.e. the actual training input, not the
-Mac-only raw LakeBeD parquets (those are already summarized by
+raw LakeBeD parquets (those are already summarized by
 data_build/lakebed_mapping_v1.py, whose column/date logic this script
 reuses where sensible).
 
 Compute requirement: pandas read_csv + describe/groupby over 34 CSV files
 (~16 MB total). No tensor op, no model, no GPU code path. CPU-only,
-runs on the Mac in well under a minute. Verdict and wall-clock are
+runs in well under a minute. Verdict and wall-clock are
 printed at the end and recorded at the top of AUDIT_REPORT.md.
 
 Cross-checked source paper:
@@ -205,7 +205,7 @@ def load_and_describe(fp, lake_id, stream):
     return row
 
 
-# ── Step 2: build per-lake, per-stream rows ──
+# ── : build per-lake, per-stream rows ──
 rows = []
 files_found = {}
 for lid in sorted(lake_to_bucket.keys()):

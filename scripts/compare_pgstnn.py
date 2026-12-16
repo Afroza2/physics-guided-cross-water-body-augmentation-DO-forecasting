@@ -1,13 +1,13 @@
-"""PISTNN (current algorithm: pool v2 + target augmentation K=2) vs PGSTNN on the shared GA task.
+"""Our model (river-extended pool + target augmentation, K=2) vs PGSTNN on the shared GA task.
 
-Re-scores saved predictions only (no training). Cells = the PGSTNN shared-task cells (PISTNN C_satcap GA test cells,
-origins 2021-04-03 .. 2022-04-02, H 1/3/5/7/14). Every PISTNN arm and every PGSTNN row is scored on exactly these
-cells; the script asserts full coverage.
+Re-scores saved predictions only (no training). Cells = the PGSTNN shared-task cells (our C_satcap GA test cells,
+origins 2021-04-03 .. 2022-04-02, H 1/3/5/7/14). Every configuration of our model and every PGSTNN row is scored on
+exactly these cells; the script asserts full coverage.
 
 Rows:
-  PISTNN ta_satcap_pool2   current algorithm (target augmentation ON)         results/v3_rerun/haraug_v1/gpu/preds
-  PISTNN C_satcap_pool2    same model, augmentation OFF                       results/v3_rerun/pool2_rivers_v1/gpu/preds
-  PISTNN C_satcap          pool v1 reference used in the earlier comparison   results/lab_pc_2026-11-20/inputs/...
+  our model, ta_satcap_pool2   target augmentation on                         results/v3_rerun/haraug_v1/gpu/preds
+  our model, C_satcap_pool2    target augmentation off                        results/v3_rerun/pool2_rivers_v1/gpu/preds
+  our model, C_satcap          original pretraining pool, no augmentation     results/lab_pc_2026-11-20/inputs/...
   PGSTNN 500 ep, best val epoch     fair selection (validation)               shared_task/epochs500/preds
   PGSTNN 1000 ep, best test epoch   optimistic ceiling (selected on test)     shared_task/epochs1000_train_all/preds
 
@@ -28,10 +28,10 @@ PG_SEEDS = [2022, 1337, 42, 123, 7, 2024]
 CELLS = REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e'
 ST = REPO / 'results/baseline_pgstnn_clean/shared_task'
 OUT = REPO / 'results/baseline_pgstnn_clean/algo_vs_pgstnn'
-PISTNN = {
-    'PISTNN ta_satcap_pool2 (aug ON, current)': REPO / 'results/v3_rerun/haraug_v1/gpu/preds/abl_ta_satcap_pool2_s{s}_GA.csv',
-    'PISTNN C_satcap_pool2 (aug OFF)': REPO / 'results/v3_rerun/pool2_rivers_v1/gpu/preds/abl_C_satcap_pool2_s{s}_GA.csv',
-    'PISTNN C_satcap (pool v1, earlier)': CELLS / 'abl_C_satcap_s{s}_GA.csv',
+OUR_MODEL = {
+    'Our model (target augmentation on)': REPO / 'results/v3_rerun/haraug_v1/gpu/preds/abl_ta_satcap_pool2_s{s}_GA.csv',
+    'Our model (target augmentation off)': REPO / 'results/v3_rerun/pool2_rivers_v1/gpu/preds/abl_C_satcap_pool2_s{s}_GA.csv',
+    'Our model (original pool, no augmentation)': CELLS / 'abl_C_satcap_s{s}_GA.csv',
 }
 PGSTNN = {
     'PGSTNN 500 ep, best val epoch (fair)': (ST / 'epochs500/preds/pgstnn_train_val_in12_s{s}.npz', 'best_val_epoch'),
@@ -40,19 +40,19 @@ PGSTNN = {
 KEY = ['forecast_day', 'station', 'H']
 
 
-def read_pistnn(path):
+def read_model_preds(path):
     d = pd.read_csv(path, dtype={'station': str}, parse_dates=['forecast_day'])
     return d.assign(station=d.station.astype(int))[KEY + ['do_obs', 'do_pred']]
 
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    c0 = read_pistnn(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
+    c0 = read_model_preds(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
     print(f'[cells] PGSTNN shared-task cells: {len(c0)} (per H {c0.groupby("H").size().to_dict()})')
     rows = []
-    for name, pat in PISTNN.items():
+    for name, pat in OUR_MODEL.items():
         for s in SEEDS:
-            p = read_pistnn(str(pat).format(s=s))
+            p = read_model_preds(str(pat).format(s=s))
             m = c0.merge(p.drop(columns='do_obs'), on=KEY, how='left')
             assert m.do_pred.notna().all(), f'{name} seed {s} misses {m.do_pred.isna().sum()} cells'
             for h, g in m.groupby('H'):
@@ -65,7 +65,7 @@ def main():
             long = pd.DataFrame({'origin': np.repeat(pd.to_datetime(o), len(hs) * len(st)),
                                  'H': np.tile(np.repeat(hs, len(st)), len(o)),
                                  'station': np.tile(st.astype(int), len(o) * len(hs)), 'do_pred': arr.reshape(-1)})
-            long['forecast_day'] = long.origin   # PISTNN 'forecast_day' = origin day (as in pgstnn_shared_task.py:149)
+            long['forecast_day'] = long.origin   # our model's 'forecast_day' = origin day (as in pgstnn_shared_task.py:149)
             m = c0.merge(long.drop(columns='origin'), on=KEY, how='left')
             assert m.do_pred.notna().all(), f'{name} seed {s} misses {m.do_pred.isna().sum()} cells'
             for h, g in m.groupby('H'):
@@ -76,10 +76,10 @@ def main():
     ms = r.groupby(['model', 'H']).agg(['mean', 'std']).drop(columns='seed')
     ms.columns = [f'{a}_{b}' for a, b in ms.columns]
     ms.reset_index().to_csv(OUT / 'metrics_mean_sd.csv', index=False)
-    order = list(PISTNN) + list(PGSTNN)
-    lines = ['# Current PISTNN algorithm vs PGSTNN, shared GA task (generated by scripts/compare_pgstnn_algo.py)', '',
+    order = list(OUR_MODEL) + list(PGSTNN)
+    lines = ['# Our model vs PGSTNN, shared GA task (generated by scripts/compare_pgstnn.py)', '',
              f'Cells: {len(c0)} = PGSTNN shared-task cells (GA daily, 24 stations, origins 2021-04-03..2022-04-02). '
-             'PISTNN mean ± sd over 5 seeds, PGSTNN over 6 (author seed 2022 + PISTNN seeds). RMSE in mg/L.', '']
+             'Our model: mean ± sd over 5 seeds; PGSTNN over 6 (author seed 2022 + our five seeds). RMSE in mg/L.', '']
     for met, lab in [('R2_NSE', 'R2 = NSE'), ('RMSE', 'RMSE, mg/L'), ('KGE', 'KGE')]:
         lines += [f'**{lab}**', '', '| model | H1 | H3 | H5 | H7 | H14 |', '|---|---|---|---|---|---|']
         for mo in order:

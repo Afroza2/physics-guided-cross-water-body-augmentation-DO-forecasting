@@ -82,7 +82,7 @@ def main():
     shutil.copytree(SRC_V1, DST_V2)
     print(f"Copied {SRC_V1} → {DST_V2}")
 
-    # Step 2: Merge ERA5 into LakeBeD pretraining files
+    # : Merge ERA5 into LakeBeD pretraining files
     for lake in PRETRAIN_LAKES:
         era5_path = find_era5_pretrain(lake)
         if era5_path is None:

@@ -1,8 +1,8 @@
 """
-extract_lakebed_pool_subdaily.py  (2026-11-20, Mac only: needs the read-only LakeBeD parquet)
+extract_lakebed_pool_subdaily.py  (needs the raw LakeBeD parquet)
 ---------------------------------------------------------------------------------------------
 Sub-daily DO and temperature for the 6 LakeBeD pool lakes (BARC, SUGG, CRAM, PRLA, GL4, SP), so the
-lab PC can run the diel extraction (scripts/lab_cpu_2026-11-20.py) without the 20 GB LakeBeD tree.
+diel extraction can run without the 20 GB LakeBeD tree.
 
 Rows kept: lake, variable in {do, temp}, depth == the most-observed depth for that variable
 (data_build/reference/step0a_sampling_2026-11-19/step0a_lakebed_native_step.csv, same rule as

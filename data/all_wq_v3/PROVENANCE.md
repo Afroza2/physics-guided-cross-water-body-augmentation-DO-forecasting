@@ -2,7 +2,6 @@
 
 Built by: `data_build/build_all_wq_v3.py`
 Build date: 2026-08-19
-Decision doc: `project-memory/REDESIGN_PLAN_2026-08-19.md` (decisions D2, D3, D6, D8)
 
 ## Sources
 

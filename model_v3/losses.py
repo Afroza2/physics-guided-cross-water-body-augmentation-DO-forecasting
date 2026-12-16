@@ -1,46 +1,21 @@
 """
 model_v3/losses.py
 =====================
-Losses for PISTNN-ST v3: masked weighted Huber (kept from model_v2), a
-re-derived DOsat (D7 -- unit-tested, see tests_smoke.py test_dosat_sanity),
-the finite-difference DO budget replacing v2's coupling_penalty (D7), and
-adaptive-lambda annealing (Wang et al. 2020) alongside the kept fixed
-schedule.
+Losses: masked weighted Huber, DO saturation (DOsat), the finite-difference DO budget term, and adaptive-lambda
+annealing (Wang et al. 2020) alongside a fixed schedule.
 
-CRITICAL invariant (same as model_v2): every physics term here expects RAW
-units (mg/L DO, deg C temp, the source unit for TN/TP/chla_ugl). Predictions
-must be inverse-transformed out of the training scaler space before being
-passed in -- run.py does this, tests_smoke.py has a dedicated raw-vs-scaled
-unit test carried over from v2's test_physics_raw_units_matter.
+Every physics term expects raw units (mg/L DO, deg C temperature, the source unit for TN/TP/chla_ugl). Predictions
+must be inverse-transformed out of the training scaler space before being passed in; run.py does this.
 
-D7 DOsat re-derivation, ROUND 2 (B2_ROUND1_FINDINGS.md addendum, root cause
-2): round-1's APHA cubic polynomial ignored salinity entirely (v2 also
-never implemented it despite its own DESIGN.md claiming DOsat(T,S)). Tolo
-is ~32 psu, where true saturation runs ~20% below the freshwater value the
-FD reaeration term was using. v3 round 2 replaces the cubic with the
-Benson-Krause (1984) exponential form used by USGS DOTABLES, parameterized
-by T (deg C) and salinity S (psu); S=0 reproduces the freshwater values
-(still verified against 14.6/9.1/7.6 mg/L at 0/20/30 C in
-tests_smoke.py's test_dosat_sanity, unchanged) and DOsat(20 C, S=35) comes
-out ~7.4 mg/L, strictly below DOsat(20 C, 0) -- verified in the new
-test_dosat_salinity:
+DOsat uses the Benson-Krause (1984) exponential form (as in USGS DOTABLES), parameterized by temperature T (deg C)
+and salinity S (psu); S = 0 gives the freshwater values (14.6 / 9.1 / 7.6 mg/L at 0 / 20 / 30 C) and
+DOsat(20 C, S=35) is about 7.4 mg/L:
   Tk = T + 273.15
   ln C* = -139.34411 + 1.575701e5/Tk - 6.642308e7/Tk^2 + 1.243800e10/Tk^3
           - 8.621949e11/Tk^4 - S*(0.017674 - 10.754/Tk + 2140.7/Tk^2)
   DOsat(T,S) = exp(ln C*)                                        (mg/L)
-S defaults to 0 (freshwater) everywhere it is not explicitly plumbed in,
-so every call site that predates this fix keeps its old freshwater
-behavior unless it now passes S_raw explicitly (run.py's compute_physics_terms
-does, using data.py's per-window phys_S salinity covariate).
-
-D7 round-1 note (superseded numerically but rationale still applies):
-model_v2's do_sat_torch (14.652*exp(-0.022*T)) undershoots the standard
-20 deg C freshwater DOsat value (9.09 mg/L) by ~0.34 mg/L -- outside this
-package's +/-0.3 mg/L smoke-test tolerance, and the old codebase's
-do_henry has a sign error that goes negative above ~20 C (known
-defect). The Benson-Krause form above has no such pathology
-over the physically relevant range and is monotonically decreasing in T
-(checked in test_dosat_sanity same as round 1).
+S defaults to 0 (freshwater) unless passed explicitly (run.py's compute_physics_terms passes data.py's per-window
+salinity covariate). The form is monotonically decreasing in T over the physically relevant range.
 """
 import torch
 import torch.nn as nn
@@ -51,7 +26,7 @@ HUBER_DELTA = 0.5
 DO_VIOLATION_MARGIN = 0.5
 EPS = 1e-6
 
-# Benson-Krause (1984) DOsat coefficients (see module docstring, D7 round 2).
+# Benson-Krause (1984) DOsat coefficients (see module docstring).
 BK_C0 = -139.34411
 BK_C1 = 1.575701e5
 BK_C2 = -6.642308e7
@@ -64,11 +39,11 @@ BK_S3 = 2140.7
 MONOD_TEMP_COEF = 0.0633
 THETA_RESP = 1.047
 
-K20_INIT = 0.4  # /day, per plan "k20 = softplus(learnable), init ~= 0.4/day"
+K20_INIT = 0.4  # /day "k20 = softplus(learnable), init ~= 0.4/day"
 
 
 # ---------------------------------------------------------------------
-# Masked, weighted Huber loss -- unchanged from model_v2
+# Masked, weighted Huber loss -- unchanged from the earlier version
 # ---------------------------------------------------------------------
 def masked_weighted_huber(pred, target, mask, weight, delta=HUBER_DELTA):
     r = pred - target
@@ -90,8 +65,8 @@ def head_balance_loss(l_do, l_chla, w_chla=1.0):
 # ---------------------------------------------------------------------
 def do_sat_torch(T_raw, S_raw=None):
     """DOsat(T, S), T in raw degrees C, S in raw psu (practical salinity
-    units). Benson-Krause (1984) form -- see module docstring for the D7
-    round-2 re-derivation rationale. S_raw=None (default) is freshwater
+    units). Benson-Krause (1984) form -- see module docstring for the
+    the original re-derivation rationale. S_raw=None (default) is freshwater
     (S=0), preserving every pre-existing call site's behavior."""
     if S_raw is None:
         S_raw = torch.zeros_like(T_raw)
@@ -130,7 +105,7 @@ def violation_rate(do_hat_raw, T_raw, S_raw=None, margin=DO_VIOLATION_MARGIN):
 
 class ReaerationRate(nn.Module):
     """k_a(T) = k20 * 1.024^(T-20), k20 = softplus(learnable), init ~=0.4/day
-    (D7). One shared scalar (not per-channel/site -- matches CouplingParams'
+. One shared scalar (not per-channel/site -- matches CouplingParams'
     treatment of alpha/beta as globally-learned physics constants)."""
 
     def __init__(self, k20_init=K20_INIT):
@@ -148,7 +123,7 @@ class ReaerationRate(nn.Module):
 
 def fd_do_budget(do_hat_raw, do_last_obs_raw, T_raw, TN_raw, TP_raw, chla_raw,
                   H, k_a_module, alpha, beta, Kn, Kp, Tref, S_raw=None):
-    """D7 finite-difference DO budget, replacing v2's coupling_penalty:
+    """Finite-difference DO budget:
 
       L_fd = | (DO_hat_{t+H} - DO_last_obs) -
                H * [k_a(T)*(DOsat(T,S) - DO_last_obs) + alpha*G(chla,T,TN,TP) - beta*R(T)] |
@@ -158,8 +133,8 @@ def fd_do_budget(do_hat_raw, do_last_obs_raw, T_raw, TN_raw, TP_raw, chla_raw,
     covariates are already extracted in data.py's make_windows_v3). H is a
     python scalar (the horizon in days) or a tensor broadcastable to the
     other args. S_raw is the raw salinity (psu) at t+H, None/omitted =
-    freshwater (D7 round 2, B2_ROUND1_FINDINGS.md root cause 2). Returns
-    the per-element absolute residual (caller reduces, e.g. .mean() over
+    freshwater. Returns
+    the per-element absolute residual (caller reduces, e.g. .mean over
     the mask-weighted valid entries -- masking happens in run.py,
     mirroring how masked_weighted_huber handles L_data).
     """
@@ -191,9 +166,8 @@ def lambda_schedule_fixed(phase, epoch=0, total_epochs=1):
 
 
 # ---------------------------------------------------------------------
-# Adaptive lambda (D7, Wang/Teng/Perdikaris gradient-norm annealing,
-# gradient-pinn.pdf Algorithm 1 -- verified against the paper text,
-# coordinator refinement 2026-08-19).
+# Adaptive lambda (Wang/Teng/Perdikaris gradient-norm annealing,
+# Algorithm 1 of Wang et al. 2020).
 #
 # Paper recipe: lam_hat = max_theta|grad_theta L_data| /
 #   (mean_theta|grad_theta L_phys_term| + eps), EMA update
@@ -208,13 +182,13 @@ def lambda_schedule_fixed(phase, epoch=0, total_epochs=1):
 # (the Huber data loss) as the fixed reference/numerator. The paper always
 # designates one reference term as the numerator; using L_data as that
 # reference for both physics terms is OUR documented adaptation, not
-# verbatim from the paper (see DESIGN_DELTA.md).
+# verbatim from the paper.
 #
 # The [LAMBDA_MIN, LAMBDA_MAX] clamp is OUR safety rail (not in the paper)
 # to keep either lambda from exploding/collapsing on a noisy single
 # gradient-norm estimate during short smoke runs.
 #
-# ROUND 2 FIX (B2_ROUND1_FINDINGS.md root cause 1): round 1 found BOTH
+# ROUND 2 FIX: the original found BOTH
 # lambda_fd and lambda_sat pinned at the clamp ceiling (10.0) from the
 # first 10-step update onward, because the physics terms live in RAW mg/L
 # units while L_data is on z-scored targets -- the Wang gradient ratio
@@ -227,7 +201,7 @@ def lambda_schedule_fixed(phase, epoch=0, total_epochs=1):
 # loss weighting operate on the normalized term. LAMBDA_MAX is lowered
 # 10.0 -> 1.0 as an additional safety rail now that the terms entering the
 # ratio are unit-comparable to L_data. `--lambda fixed` is UNCHANGED (still
-# operates on RAW-unit terms, v2-compatible, for round-1 comparability).
+# operates on RAW-unit terms, v2-compatible, for the original comparability).
 # ---------------------------------------------------------------------
 LAMBDA_ADAPTIVE_INIT = 1.0
 LAMBDA_MIN = 1e-4
@@ -235,7 +209,7 @@ LAMBDA_MAX = 1.0
 LAMBDA_EMA_ALPHA = 0.9
 LAMBDA_UPDATE_EVERY = 10
 
-# EMA momentum for the per-term RMS-normalization denominator (round 2,
+# EMA momentum for the per-term RMS-normalization denominator (the original,
 # root cause 1 fix) -- updated every batch (not gated to the 10-step
 # lambda-update cadence), initialized to the first batch's own RMS.
 RMS_EMA_MOMENTUM = 0.99
@@ -258,7 +232,7 @@ def rms_ema_update(rms_ema_prev, batch_rms, momentum=RMS_EMA_MOMENTUM):
     batch_rms: a scalar tensor (from masked_rms) or None (skip -> keep
     rms_ema_prev unchanged). rms_ema_prev=None means "not yet initialized"
     -> the first real batch_rms seeds it directly (no partial-momentum
-    blend on step 1, matching the plan's "initialized on the first
+    blend on step 1, i.e. "initialized on the first
     batch"). Returns a plain python float."""
     if batch_rms is None:
         return rms_ema_prev

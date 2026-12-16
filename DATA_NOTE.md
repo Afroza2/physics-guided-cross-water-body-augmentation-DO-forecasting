@@ -1,6 +1,6 @@
 # Data included in this repository
 
-Only publicly available data are included (decision 2026-12-04). Everything else is rebuilt from its source with `data_build/`.
+Only publicly available data are included. Everything else is rebuilt from its source with `data_build/`.
 
 | Included | Source (public) |
 |---|---|

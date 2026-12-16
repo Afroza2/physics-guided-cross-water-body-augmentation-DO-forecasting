@@ -1,5 +1,5 @@
 """
-build_mendota_hf_lst_v3.py  (2026-11-20, Step A of the LST day-boundary sensitivity)
+build_mendota_hf_lst_v3.py  (local-standard-time day-boundary sensitivity)
 ------------------------------------------------------------------------------------
 Rebuild Mendota's HF daily panel with the SAME rule as build_all_wq_v3.build_hf_files
 (unit remap, sentinel/bounds filter, most-observed depth per variable, daily median),
@@ -80,7 +80,7 @@ def main():
     best = {}
     for v in sorted({v for v, _ in counts}):
         dc = pd.Series({d: n for (vv, d), n in counts.items() if vv == v}).sort_index()
-        best[v] = dc.idxmax()  # first max over sorted depths, as groupby(...).count().idxmax()
+        best[v] = dc.idxmax()  # first max over sorted depths, as groupby(...).count.idxmax
     print("best depth per variable:", best, flush=True)
 
     # pass 2: rows at the best depth only -> (date, variable, observation)

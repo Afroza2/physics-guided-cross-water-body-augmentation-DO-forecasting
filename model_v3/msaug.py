@@ -55,11 +55,11 @@ Descriptors (decision 6): temp_mean and temp_seasonal_amp are recomputed from th
 (harmonize.thermal_class cuts 4/25/28 degC); a change of class is logged. chla_ugl_median, body_type and
 morphology come from the parent (temporal) or the seasonal donor (spatial).
 
-Diel (sub-daily) augmentation: diel_augment_day() scales a day's within-day DO-ratio and temperature
+Diel (sub-daily) augmentation: diel_augment_day scales a day's within-day DO-ratio and temperature
 anomalies and re-aggregates with the daily MEAN (the pool aggregator). Because the anomalies average to
 zero, the daily mean changes only through the curvature of DOsat(T) -- see tests_msaug.py for the size.
 
-Causal components for targets (Step 2.5, not wired into the model): causal_components() fits the annual
+Causal components for targets (, not wired into the model): causal_components fits the annual
 harmonics on the train period only and uses trailing means only, so a value at day t never depends on
 any day after t.
 """
@@ -446,7 +446,7 @@ def diel_augment_day(do, temp, S, alpha_do, alpha_t, dT):
 
 # ------------------------------------------------------------------ causal components (targets)
 def causal_components(dates, x, train_end, trend_win=90, syn_win=7):
-    """Causal decomposition for a TARGET series (Step 2.5 leakage rule). Annual harmonics are fit on
+    """Causal decomposition for a TARGET series (leakage rule). Annual harmonics are fit on
     days <= train_end only; trend = trailing mean over trend_win days of (x - seasonal); synoptic =
     trailing mean over syn_win days of (x - seasonal - trend). Every output at day t uses x[<= t] only.
     NaNs in x are skipped by the trailing means (min_periods=1)."""

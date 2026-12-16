@@ -4,7 +4,7 @@ Source: https://sdsc.osn.xsede.org/bio230014-bucket01/challenges/scores/bundled-
         project_id=neon4cast/duration=P1D/variable=oxygen/model_id=*/data_0.parquet
 Two passes per file (HTTP range reads): (1) read only the site_id column of each row group; (2) read the other
 columns only for row groups that contain LIRO or PRPO rows, then filter rows exactly. Total transfer is capped at
-CAP_BYTES (1 GB, the amount agreed with the user); the script stops if the cap would be exceeded. Out: data/external/neon_challenge_live_2026-12-11/scores_LIRO_PRPO.parquet
+CAP_BYTES (1 GB); the script stops if the cap would be exceeded. Out: data/external/neon_challenge_live_2026-12-11/scores_LIRO_PRPO.parquet
 + fetch_log.csv (model, file size, row groups read, rows kept).
 """
 import io, sys, urllib.request

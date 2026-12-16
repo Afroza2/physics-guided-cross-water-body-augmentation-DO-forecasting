@@ -1,5 +1,8 @@
+# Python 3.12 or older: some pinned versions below have no Python 3.13 wheels.
 numpy==2.0.2
 pandas==2.3.3
 scipy==1.13.1
 scikit-learn==1.6.1
 torch==2.8.0
+pyarrow==17.0.0
+matplotlib==3.9.2

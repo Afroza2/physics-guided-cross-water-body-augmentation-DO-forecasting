@@ -16,7 +16,7 @@ import numpy as np
 from pathlib import Path
 
 BASE     = Path("./raw/codebase")
-TOLO_DIR = BASE / "PISTNN-tolo"
+TOLO_DIR = BASE / "tolo"
 OUT_DIR  = BASE / "lakebed_wq_v1"
 OUT_DIR.mkdir(exist_ok=True)
 

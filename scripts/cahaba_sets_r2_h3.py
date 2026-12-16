@@ -1,13 +1,12 @@
 """Cahaba, 6 five-station sets, full data, H = 3 d: R2 (squared Pearson) with vs without target augmentation, mean of
-5 seeds. Without = final_imp0 C_satcap_cahaba_<set>_imp0; with = fix_neon_v1 ta_satcap_cahaba_<set>_imp0_bf (body-type fix).
-Backs the v3 sentence "R2 at 3 days is about 0.002 higher with augmentation across the 6 station sets".
+5 seeds. Without = C_satcap_cahaba_<set>_imp0; with = ta_satcap_cahaba_<set>_imp0_bf (river donor cell).
 Out: results/stats_imp0/cahaba_sets_r2_h3.csv"""
 import sys
 from pathlib import Path
 import pandas as pd
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
-from stats_imp0 import FINAL, FIX, load  # noqa: E402
+from bootstrap_stats import FINAL, FIX, load  # noqa: E402
 from neon_challenge_compare import met  # noqa: E402
 rows = []
 for st in ['setA', 'set1', 'set2', 'set3', 'set4', 'set5']:

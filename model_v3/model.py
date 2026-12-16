@@ -1,37 +1,22 @@
 """
 model_v3/model.py
 ====================
-PISTNN-ST v3: GRU-D-lite decay input (D9) + gated pre-norm station
-attention (D5) + FiLM conditioning (D8), on top of the same 2-layer
-bidirectional GRU temporal encoder as model_v2 (read-only reference;
-untouched).
+The forecasting network: a decay input for missing observations (GRU-D-lite), an optional station-attention or
+graph block, FiLM conditioning on static site descriptors, a temporal encoder (bidirectional GRU or Transformer),
+and DO (and optionally Chl-a) heads for each forecast horizon.
 
-Divergences from model_v2/pistnn_st.py, tagged by decision number (full
-rationale in DESIGN_DELTA.md):
-  - D9: a DecayInput module runs BEFORE the GRU. For each of the C dynamic
-    channels: x_in = m*x + (1-m)*(gamma*x_last + (1-gamma)*x_clim),
-    gamma = exp(-softplus(w_c)*dt), one learnable rate w_c per channel.
-    Mask and (capped, scaled) delta_t are ALSO appended as extra input
-    channels, tripling the encoder's input width plus day_sin/day_cos.
-  - D5: StationAttention is replaced by StationAttentionGated:
-    h' = h + g * MHA(LayerNorm(h), edge_feats), g a scalar nn.Parameter
-    initialized to 0.0. No post-attention LayerNorm on the residual path
-    (v2 had `LayerNorm(h + Attention(h))`, which is why Mendota V1 != V0 at
-    init even with S=1 -- the q/k/v/out projections and the post-LN still
-    transform the signal). With g=0 at init this block is EXACTLY the
-    identity for any S, not just architecturally residual-shaped.
-  - D8: FiLMConditioning -- a small zero-init linear layer maps the static
-    per-site conditioning vector (+ missing bits) to a per-site
-    (scale, shift) pair applied to the encoder output: scale = 1+tanh(Ws),
-    shift = Wb. Zero-initialized so this is also an identity at init.
-  - `--cond partition` reproduces v2's bucket-model-per-partition behavior
-    at the run.py level (no FiLM, no attention needed at all-model level);
-    `--cond global` is one shared model with no descriptors, no FiLM;
-    `--cond global_cond` is one shared model + FiLM. All three use the same
-    PISTNN_ST_v3 class; the difference is purely which flags run.py passes
-    at construction time (use_film / cond_vec).
-  - Heads unchanged in shape from v2 (dual DO/Chl-a, horizons [7,14]);
-    `--chla off` (heads="do_only") disables the chla head entirely.
+  - DecayInput runs before the encoder. For each of the C dynamic channels:
+    x_in = m*x + (1-m)*(gamma*x_last + (1-gamma)*x_clim), gamma = exp(-softplus(w_c)*dt), one learnable rate w_c per
+    channel. Mask and (capped, scaled) delta_t are also appended as input channels, so the encoder input width is
+    3C plus day_sin/day_cos.
+  - StationAttentionGated: h' = h + g * MHA(LayerNorm(h), edge_feats), g a scalar parameter initialized to 0.0, so
+    the block is exactly the identity at initialization for any number of stations S.
+  - FiLMConditioning: a zero-initialized linear layer maps the static per-site conditioning vector (+ missing bits)
+    to a per-site (scale, shift) applied to the encoder output: scale = 1+tanh(Ws), shift = Wb (identity at init).
+  - `--cond partition` trains one model per partition (no FiLM); `--cond global` is one shared model with no
+    descriptors; `--cond global_cond` is one shared model + FiLM. All use the same SpatioTemporalModel class; only
+    the options passed by run.py differ (use_film / cond_vec).
+  - `--chla off` (heads="do_only") disables the Chl-a head.
 """
 import math
 
@@ -47,7 +32,7 @@ EDGE_HIDDEN = 16
 N_HORIZONS = 2
 
 _SOFTPLUS_INV_0_1 = math.log(math.expm1(0.1))
-_SOFTPLUS_INV_DECAY_INIT = math.log(math.expm1(0.1))  # gamma decay rate init ~0.1/day, per plan
+_SOFTPLUS_INV_DECAY_INIT = math.log(math.expm1(0.1))  # gamma decay rate init ~0.1/day
 LOOKBACK_DEFAULT = 14
 
 
@@ -78,7 +63,7 @@ def window_interp_nomask(x, m, clim):
 
 
 class DecayInput(nn.Module):
-    """GRU-D-lite input estimation (D9).
+    """GRU-D-lite input estimation.
 
     Input per window: x [B,S,L,C] (NaN already replaced by 0 upstream),
     m [B,S,L,C] in {0,1}, dt_raw [B,S,L,C] (days since last real obs,
@@ -86,7 +71,7 @@ class DecayInput(nn.Module):
 
     x_last[b,s,l,c] = last real x at or before position l in THIS window
     (forward-fill within the window using m), else clim at that position
-    (per plan: "x_last = last real value within the window (else
+    ("x_last = last real value within the window (else
     climatology)").
 
     gamma[c] = exp(-softplus(w_c) * dt_capped), dt_capped = clip(dt_raw, 0,
@@ -96,7 +81,7 @@ class DecayInput(nn.Module):
     x_in = m*x + (1-m)*(gamma*x_last + (1-gamma)*clim)
 
     Output: concat([x_in, m, dt_capped/LOOKBACK], dim=-1) -> [B,S,L,3C]
-    (masks and delta-t are ALSO appended as input channels, per plan --
+    (masks and delta-t are ALSO appended as input channels --
     "the model sees what is real").
     """
 
@@ -104,7 +89,7 @@ class DecayInput(nn.Module):
         super().__init__()
         self.C = n_channels
         self.lookback = lookback
-        # B3 (2026-08-21): the staleness cap used to be hard-tied to the
+        # the staleness cap used to be hard-tied to the
         # look-back length (14 d). On sparsely sampled sites that SATURATES:
         # Tolo's median gap is 23 d, so nearly every gap hit the cap, the
         # model could not tell 20 days stale from 60, gamma sat permanently
@@ -139,8 +124,8 @@ class DecayInput(nn.Module):
 
 class TemporalEncoder(nn.Module):
     """2-layer bidirectional GRU -> concatenated final hidden state ->
-    LayerNorm. Same as model_v2.pistnn_st.TemporalEncoder except d_in is
-    the D9-widened input (3C + 2 for day_sin/day_cos), passed in by the
+    LayerNorm. Same as the earlier version except d_in is
+    the widened input (3C + 2 for day_sin/day_cos), passed in by the
     caller.
     """
 
@@ -165,7 +150,7 @@ class TemporalEncoder(nn.Module):
         read the state off the LAST `tail` steps only. Forward half = output
         at the final step (has seen context + window); backward half = output
         at the first of the last `tail` steps (its backward pass has seen the
-        window only). With tail == x.shape[1] this equals forward() exactly."""
+        window only). With tail == x.shape[1] this equals forward exactly."""
         self.gru.flatten_parameters()
         out, _ = self.gru(x)
         out = out[:, -tail:, :]
@@ -256,15 +241,15 @@ class PatchTSTEncoder(nn.Module):
 
 
 class StationAttentionGated(nn.Module):
-    """D5 fix: h' = h + g * MHA(LayerNorm(h), edge_feats), g a scalar
+    """h' = h + g * MHA(LayerNorm(h), edge_feats), g a scalar
     nn.Parameter initialized to 0.0. Pre-norm, NO post-attention LayerNorm
-    on the residual path (unlike v2's StationAttention, which wrapped the
+    on the residual path (unlike the earlier version's StationAttention, which wrapped the
     whole residual in a further LayerNorm -- that is exactly why Mendota
     V1 != V0 at init, even at S=1: LayerNorm(h + out_proj(v_proj(h))) is
     not h even when attention degenerates to weight-1.0-on-self, because
     the out_proj/v_proj compositions and the final LN still transform h).
     With g initialized to 0.0, this module is bit-exact identity for any S
-    at init (tests_smoke.py test_identity_at_init checks this directly).
+    at init .
     """
 
     def __init__(self, d_model=D_MODEL, n_heads=N_HEADS, edge_dim=2, edge_hidden=EDGE_HIDDEN):
@@ -283,7 +268,7 @@ class StationAttentionGated(nn.Module):
             nn.Linear(edge_dim, edge_hidden), nn.ReLU(),
             nn.Linear(edge_hidden, n_heads),
         )
-        self.gate = nn.Parameter(torch.tensor(0.0))  # D5 zero-init gate
+        self.gate = nn.Parameter(torch.tensor(0.0))  # zero-init gate
 
     def forward(self, h, edge_feats, station_mask=None):
         B, S, D = h.shape
@@ -313,7 +298,7 @@ class StationAttentionGated(nn.Module):
 
 
 class DirectedFlowMixing(nn.Module):
-    """S1 `--spatial flow` (NEXT_STEPS 2026-08-24 B): scalar-parameterized
+    """`--spatial flow`: scalar-parameterized
     directed mixing over the river graph. ~4 learnable scalars (vs the 66,453
     dead params of StationAttentionGated), so it can actually fine-tune from the
     ~620 target windows where the attention block got zero pretraining gradient.
@@ -336,7 +321,7 @@ class DirectedFlowMixing(nn.Module):
     self-loop(3). estuary (edge_dim=3): dist(0), self-loop(1), transect(2) -- no
     direction/connected. lake (edge_dim=2): dist(0), self-loop(1).
 
-    g=0 at init -> EXACT identity for any S (tests_smoke checks this), same
+    g=0 at init -> EXACT identity for any S , same
     zero-init-gate property as StationAttentionGated; exposes self.gate so
     set_gate_frozen / gate reporting work unchanged.
     """
@@ -355,7 +340,7 @@ class DirectedFlowMixing(nn.Module):
         self.beta = nn.Parameter(torch.tensor(0.0))
         self.gamma = nn.Parameter(torch.tensor(0.0))
         # gate_init=0.0 -> identity at init (default, preserves smoke tests).
-        # S1 escalation: gate_init>0 makes the block active from the first
+        # gate_init>0 makes the block active from the first
         # fine-tune step so the gate/scalars actually receive gradient (the
         # zero-init gate otherwise never escapes 0 under the single-station
         # pretraining regime). S=1 targets still get the gate frozen to 0 by
@@ -394,7 +379,7 @@ class DirectedFlowMixing(nn.Module):
 
 
 class DirectedFlowPropagation(nn.Module):
-    """S1 `--spatial flowfree` (pinn-gnn / L1 spirit): a FIXED (non-learned)
+    """`--spatial flowfree` (pinn-gnn / L1 spirit): a FIXED (non-learned)
     directed graph operator with only a learned output gate -- ~1 param. The
     graph structure does the work, so there is nothing for phase-1's absent
     spatial gradient to starve.
@@ -448,7 +433,7 @@ class DirectedFlowPropagation(nn.Module):
 
 
 class PhysAdvectiveDiffusion(nn.Module):
-    """S1 `--spatial phys`: PARAMETER-FREE, physics-defined directed propagation
+    """`--spatial phys`: PARAMETER-FREE, physics-defined directed propagation
     (physics-as-geometry). Zero nn.Parameter, zero hardcoded constants -- the
     mixing weights and per-node strength are set by the water body's PHYSICS
     (flow direction, discharge, distance), normalized by a data-derived scale.
@@ -525,13 +510,12 @@ HYBRIDGRAPH_D_CTX = 16
 
 
 class HybridGraphContext(nn.Module):
-    """`--spatial hybridgraph` (reviewer Point 3, EAAI rejection: "no
+    """`--spatial hybridgraph` (
     coordinates, no adjacency matrix, no graph, no station embeddings").
     A cross-SITE similarity graph over site/station NODES -- NOT an
     S-dimension coupling operator like StationAttentionGated/DirectedFlow*
     (those saw a characterized-null neighbour signal, S=1 at pretraining,
-    and a zero-init gate that sat inert; see SPATIAL_MODULE_DESIGN.md /
-    handoff-plan.md for the full rationale). This module instead builds a
+    and a zero-init gate that sat inert). This module instead builds a
     context vector per site that trains at pretraining (every source-pool
     node has kNN similarity neighbours) and is UNGATED / always active --
     no zero-init gate, the recorded failure mode.
@@ -550,7 +534,7 @@ class HybridGraphContext(nn.Module):
     A_sim (kNN cosine, k=3, symmetrized -- data.build_roster_adjacency)
     guarantees every node has neighbours regardless of source, which is
     exactly the fix for the S=1-at-pretraining problem the other spatial
-    arms could not escape.
+    configurations could not escape.
 
     `n_layers` GCN-style layers (A @ h, then a linear + ReLU) turn the
     per-node representation into ctx_static [N, d_ctx]. A season head then
@@ -562,8 +546,8 @@ class HybridGraphContext(nn.Module):
 
     `node_idx` may be [B] (one node per window, S=1 pretraining panels) or
     [B, S] (one node PER STATION in a multi-station fine-tune window, e.g.
-    GA's 24 stations are 24 distinct graph nodes) -- this generalizes the
-    plan's `windows_to_node_idx(...) -> [B]` shorthand to the S>1 case,
+    GA's 24 stations are 24 distinct graph nodes) -- this generalizes
+    `windows_to_node_idx(...) -> [B]` to the S>1 case,
     since a GA/Ohio fine-tune window has S different nodes, not one; at
     S=1 the two are numerically identical after the model's own broadcast.
     day_sin/day_cos must be the same shape as node_idx.
@@ -589,12 +573,12 @@ class HybridGraphContext(nn.Module):
         self.alpha = nn.Parameter(torch.tensor(0.0))  # sigmoid(alpha) mixes A_phys/A_sim; NO zero-init gate
         self.gcn_layers = nn.ModuleList([nn.Linear(d_ctx, d_ctx) for _ in range(n_layers)])
         self.season_head = nn.Sequential(nn.Linear(d_ctx + 2, d_ctx), nn.ReLU(), nn.Linear(d_ctx, d_ctx))
-        # Mechanism test (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT round 2): bound the
+        # Mechanism test: bound the
         # context's variance/magnitude before it reaches FiLM. ctx_norm -> LayerNorm
         # over d_ctx; ctx_init -> a LEARNABLE scalar multiplier starting at ctx_init
         # (small NON-zero, e.g. 0.1 -- a zero-init gate is the recorded failure mode
         # and is deliberately not offered). Both None/False by default -> this block
-        # is absent and the module is byte-identical to the round-2 build.
+        # is absent and the module is byte-identical to the original build.
         self.ctx_norm = nn.LayerNorm(d_ctx) if ctx_norm else None
         self.ctx_scale = nn.Parameter(torch.tensor(float(ctx_init))) if ctx_init is not None else None
         # Roster buffers: sized to n_nodes_max so a fine-tune roster (more
@@ -611,10 +595,9 @@ class HybridGraphContext(nn.Module):
         """node_feats [N,F], A_phys/A_sim [N,N], N <= n_nodes_max. Called by
         run.py once per phase (pretrain: source pool only; fine-tune: pool
         + this target's nodes -- a FRESH call each fine-tune target, same
-        pattern as run.py always constructing a fresh PISTNN_ST_v3).
+        pattern as run.py always constructing a fresh SpatioTemporalModel).
 
-        frozen_mask [N] bool, optional: leakage rule (handoff-plan.md
-        decision 8) -- at fine-tune time, source-pool node ROWS are frozen
+        frozen_mask [N] bool, optional: leakage rule -- at fine-tune time, source-pool node ROWS are frozen
         (detached from the graph, see static_context) so a target's labels
         never update the pretrained source context; target row(s) stay
         trainable. None (pretrain; every node is source) -> nothing frozen."""
@@ -676,9 +659,9 @@ class HybridGraphContext(nn.Module):
 
 
 class FiLMConditioning(nn.Module):
-    """D8: static per-site conditioning vector -> per-site (scale, shift)
+    """static per-site conditioning vector -> per-site (scale, shift)
     applied to the encoder output h. scale = 1 + tanh(Ws), shift = Wb, both
-    linear layers zero-initialized so this is identity at init (tests_smoke
+    linear layers zero-initialized so this is identity at init (
     checks this directly)."""
 
     def __init__(self, cond_dim, d_model=D_MODEL):
@@ -696,7 +679,7 @@ class FiLMConditioning(nn.Module):
 
 
 class CouplingParams(nn.Module):
-    """Kept for interface parity with v2 (alpha/beta used by the D7 FD
+    """Kept for interface parity with v2 (alpha/beta used by the FD
     budget's growth/respiration terms, not the removed coupling_penalty)."""
 
     def __init__(self):
@@ -711,7 +694,7 @@ class CouplingParams(nn.Module):
         return F.softplus(self.beta_raw)
 
 
-class PISTNN_ST_v3(nn.Module):
+class SpatioTemporalModel(nn.Module):
     """Full v3 model: DecayInput -> TemporalEncoder -> [StationAttentionGated]
     -> [FiLMConditioning] -> dual regression heads.
 
@@ -721,8 +704,8 @@ class PISTNN_ST_v3(nn.Module):
 
     spatial: "off" | "gated" | "flow" | "flowfree" -- "off" skips the spatial
       block entirely (temporal encoder output goes straight to FiLM/heads);
-      "gated" is D5 StationAttentionGated; "flow" is DirectedFlowMixing (S1,
-      scalar directed mixing); "flowfree" is DirectedFlowPropagation (S1, fixed
+      "gated" is StationAttentionGated; "flow" is DirectedFlowMixing
+      scalar directed mixing); "flowfree" is DirectedFlowPropagation
       directed graph operator + learned gate). All four expose self.attn (None
       for "off") with a zero-init `gate`, so set_gate_frozen and identity-at-init
       hold uniformly.
@@ -756,7 +739,7 @@ class PISTNN_ST_v3(nn.Module):
         self.heads = heads
         self.n_dyn_channels = n_dyn_channels
 
-        # dt_cap=None -> cap = lookback (pre-B3 behaviour, reproduces exactly)
+        # dt_cap=None -> cap = lookback (default)
         self.decay = DecayInput(n_dyn_channels, lookback, dt_cap=dt_cap)
         self.input_mode = input_mode  # "d9" = DecayInput (default); "interp" = window_interp_nomask
         d_in = 3 * n_dyn_channels + 2  # +2 for day_sin, day_cos
@@ -799,16 +782,16 @@ class PISTNN_ST_v3(nn.Module):
         elif spatial == "hybridgraph":
             # HybridGraphContext is a CONTEXT module (per-site graph features
             # feeding FiLM), not an S-dimension coupling operator -- self.attn
-            # stays None for this arm (D5/S1's attn dispatch is untouched).
+            # stays None for this configuration (the attention dispatch is untouched).
             # graph_node_features is set by the caller (run.py) before the
-            # first forward -- see PISTNN_ST_v3.graph / set_roster.
+            # first forward -- see SpatioTemporalModel.graph / set_roster.
             self.attn = None
             self.graph = HybridGraphContext(n_features=graph_node_features,
                                             ctx_init=graph_ctx_init, ctx_norm=graph_ctx_norm)
             # Ungated concat: FiLM sees [cond_vec ; ctx_win], so its input
-            # width grows by d_ctx. FiLM is ALWAYS constructed for this arm
+            # width grows by d_ctx. FiLM is ALWAYS constructed for this configuration
             # (even if use_film is False / cond_vec is None at forward time)
-            # -- see forward()'s hybridgraph branch, which then feeds ctx_win
+            # -- see forward's hybridgraph branch, which then feeds ctx_win
             # alone when cond_vec is absent.
             self.film = FiLMConditioning(cond_dim + self.graph.d_ctx, d_h)
             self.do_head = nn.Linear(d_h, n_horizons)
@@ -900,7 +883,7 @@ class PISTNN_ST_v3(nn.Module):
             # see HybridGraphContext docstring). node_idx/graph_day_sin/
             # graph_day_cos default to "node 0 / this window's own last-
             # lookback day_sin,cos" when the caller does not supply them (e.g.
-            # a standalone forward() call in a test), so this arm is always
+            # a standalone forward call in a test), so this configuration is always
             # callable without extra plumbing.
             if node_idx is None:
                 # Review fix (2026-09-08): a silent node-0 default would give
@@ -944,7 +927,7 @@ class PISTNN_ST_v3(nn.Module):
         return wide
 
     def set_gate_frozen(self, frozen):
-        """F1 (D10 follow-up, B2_ROUND2_FINDINGS.md): hard-freeze the
+        """Hard-freeze the
         StationAttentionGated scalar gate at 0.0 whenever the training
         group this model instance is about to see has S==1 stations --
         phase-1 pretraining (sources are always single-site; handled
@@ -955,11 +938,11 @@ class PISTNN_ST_v3(nn.Module):
         frozen=True: zeros the gate value and sets requires_grad=False, so
         it neither moves nor lets gradient reach the attention submodule's
         q/k/v/out projections (gate=0 kills that path entirely, same
-        reasoning as D5's zero-init-is-identity property, just pinned
+        reasoning as zero-init-is-identity property, just pinned
         instead of merely initialized). frozen=False: re-enables the
         gate's gradient (S>1 fine-tunes) via requires_grad_(True), leaving
         its value untouched -- correct because every fine-tune target
-        constructs a FRESH PISTNN_ST_v3 instance (run.py never reuses a
+        constructs a FRESH SpatioTemporalModel instance (run.py never reuses a
         model object across targets), so the gate is always still at its
         own 0.0 construction-time init when this is called; loading
         pretrain weights first is safe too, since the pretrain checkpoint

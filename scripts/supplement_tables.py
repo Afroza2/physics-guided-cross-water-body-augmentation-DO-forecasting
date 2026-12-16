@@ -1,5 +1,5 @@
-"""Supplement numbers for draft v3 open items (2026-12-10), all on --impute none runs, 5 seeds (1337/42/123/7/2024).
-S1  per-seed RMSE/MAE/R2/NSE/KGE, main arm (aug ON, full data), H 7 and 14.
+"""Supplementary tables, all from runs without input interpolation (--impute none), 5 seeds (1337/42/123/7/2024).
+S1  per-seed RMSE/MAE/R2/NSE/KGE, main configuration (target augmentation, full data), H 7 and 14.
 S2  limited-data table: all five metrics, mean and sd over seeds, without (C_) / with (ta_) augmentation.
 S3  saturation violation rate: share of forecast cells with do_pred > DOsat(T_obs on forecast day) + 0.5 mg/L.
     DOsat = model_v3.data.do_sat_np (Benson-Krause, freshwater). T = daily mean water temperature from the panel.
@@ -11,17 +11,17 @@ import numpy as np, pandas as pd
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts')); sys.path.insert(0, str(REPO))
 sys.argv = sys.argv[:1]
-import journal_update_dec4 as J  # noqa
-from stats_imp0 import FINAL, FIX, IMP0, NEONLOW, load  # noqa
-ALLT = REPO / 'results/v3_rerun/alltargets_v1/gpu/preds'  # Cahaba 5 %/30 d (2026-12-11)
-from compare_pgstnn_algo import CELLS, KEY, read_pistnn  # noqa
-from stats_main import pistnn_frames  # noqa
-from compare_pgstnn_algo import SEEDS  # noqa
+import metrics as M  # noqa: E402
+from bootstrap_stats import FINAL, FIX, IMP0, NEONLOW, load  # noqa
+ALLT = REPO / 'results/v3_rerun/alltargets_v1/gpu/preds'  # Cahaba 5 % / last 30 d
+from compare_pgstnn import CELLS, KEY, read_model_preds  # noqa
+from stats_main import model_frames  # noqa
+from compare_pgstnn import SEEDS  # noqa
 from model_v3.data import do_sat_np  # noqa
 OUT = REPO / 'results/stats_imp0/supplement_imp0'; OUT.mkdir(parents=True, exist_ok=True)
 SEEDS_ORDER = None
-c0 = read_pistnn(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
-main = {'GA': [f.assign(seed=s) for f, s in zip(pistnn_frames(IMP0 / 'abl_ta_satcap_pool2_imp0_s{s}_GA.csv', c0), SEEDS)],
+c0 = read_model_preds(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
+main = {'GA': [f.assign(seed=s) for f, s in zip(model_frames(IMP0 / 'abl_ta_satcap_pool2_imp0_s{s}_GA.csv', c0), SEEDS)],
         'Ohio': load(IMP0, 'ta_satcap_pool2_imp0', 'Ohio'),
         'Cahaba setA': load(FIX, 'ta_satcap_cahaba_setA_imp0_bf', 'Cahaba'),
         'Mendota LakeBeD': load(FINAL, 'ta_satcap_lakebed_imp0', 'Mendota'),
@@ -32,14 +32,14 @@ for t, fr in main.items():
     for f in fr:
         s = int(f.seed.iloc[0]) if 'seed' in f else None
         for h in (7, 14):
-            g = f[f.H == h]; rows.append(dict(target=t, seed=s, H=h, N=len(g), **J.met(g.do_obs, g.do_pred)))
+            g = f[f.H == h]; rows.append(dict(target=t, seed=s, H=h, N=len(g), **M.met(g.do_obs, g.do_pred)))
 s1 = pd.DataFrame(rows); s1.to_csv(OUT / 'S1_seeds_main.csv', index=False, float_format='%.4f')
 # S2
 rows = []
 for reg in ['T20', 'T05', 'hist30']:
     for t in ['GA', 'Ohio', 'Mendota', 'Cahaba', 'LIRO', 'PRPO']:
         for arm, lab in [('C', 'without'), ('ta', 'with')]:
-            if t == 'Cahaba':   # set A; T20 from final_imp0 / fix_neon_v1, T05 and hist30 from alltargets_v1
+            if t == 'Cahaba':   # set A; folder per regime as in scripts/run_local_gpu.py
                 if arm == 'C': d_, a_ = (FINAL if reg == 'T20' else ALLT), f'C_{reg}_cahaba_setA_imp0'
                 else: d_, a_ = (FIX if reg == 'T20' else ALLT), f'ta_{reg}_cahaba_setA_imp0_bf'
             elif t in ('LIRO', 'PRPO'):
@@ -48,8 +48,8 @@ for reg in ['T20', 'T05', 'hist30']:
                 d_, a_ = IMP0, f'{arm}_{reg}_pool2_imp0'
             try: fr = load(d_, a_, t)
             except AssertionError: continue
-            for h in J.HS:
-                m = pd.DataFrame([J.met(f[f.H == h].do_obs, f[f.H == h].do_pred) for f in fr])
+            for h in M.HS:
+                m = pd.DataFrame([M.met(f[f.H == h].do_obs, f[f.H == h].do_pred) for f in fr])
                 d = dict(regime=reg, target=t, augmentation=lab, H=h, N=len(fr[0][fr[0].H == h]))
                 for k in ['RMSE', 'MAE', 'R2', 'NSE', 'KGE']: d[k] = m[k].mean(); d[k + '_sd'] = m[k].std(ddof=1)
                 rows.append(d)

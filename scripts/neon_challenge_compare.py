@@ -4,7 +4,7 @@ submissions (Zenodo 11087208) on daily surface DO, lakes LIRO and PRPO.
 Matching: a challenge forecast is (site, reference_datetime=issue day, datetime=target day).
 Our preds rows are (target=site, forecast_day=issue day, H). Horizon H = datetime - reference_datetime
 (days). A cell is scored only if both sides have it; metrics for each challenge model and for our
-arms are computed on exactly that shared cell set (our arms: per seed, then mean +- sd over 5 seeds).
+configurations are computed on exactly that shared cell set (ours: per seed, then mean +- sd over 5 seeds).
 Challenge point forecast = the 'mean' column, observation = the challenge 'observation' column
 (also checked against our do_obs).
 
@@ -93,7 +93,7 @@ def main():
     L = pd.DataFrame(rows)
     L.to_csv(OUT / "neon_compare_long.csv", index=False, float_format="%.6f")
 
-    # summary: per site x H x challenge model, the model's metrics and our arms' mean+-sd on that model's cells
+    # summary: per site x H x challenge model, the model's metrics and our mean+-sd on that model's cells
     M = ["RMSE", "MAE", "R2", "NSE", "KGE"]
     ch = L[L.seed == ""].set_index(["model", "site", "H"])
     ou = L[L.seed != ""].copy()

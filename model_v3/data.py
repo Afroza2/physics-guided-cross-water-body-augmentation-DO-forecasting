@@ -1,35 +1,21 @@
 """
 model_v3/data.py
 ==================
-v3 data loading + D9 missingness-aware window builder for PISTNN-ST v3.
+Data loading and the missingness-aware window builder.
 
-Adapted from model_v2/data.py (read-only reference; model_v2 itself is
-untouched). Divergences from v2, each tagged with its design-decision
-number, are documented in DESIGN_DELTA.md -- read that file for the
-rationale. Summary of what changed here:
-  - D9: no interpolate_daily / impute_missing / ffill-bfill calendar
-    padding anywhere. Panels carry explicit NaN. Windows are emitted only
-    where a real (non-imputed) target observation exists at t+H for at
-    least one horizon H.
-  - D9: per-channel [x, mask, delta_t] triple is exposed per dynamic
-    channel, plus a train-split-only site/channel climatology aligned to
-    every window step (used by model.py's GRU-D-lite decay input).
-  - chla_ugl only (chla_rfu excluded) -- see plan section "data.py -- v3
-    loading + D9 missingness".
-  - Ohio: discharge_m3s added as a dynamic channel; drain_area_sqmi added
-    as a static per-station covariate (log10 + z-score).
-  - GA: roster is all 24 stations (including 23362095 -- coordinator
-    correction 2026-08-19, see GA_EXCLUDE_STATIONS comment below; do not
-    exclude it).
-  - Tolo: coordinates come from tolo_station_coords_v3.csv, never
-    hardcoded.
-  - D8: static conditioning vector per site from site_descriptors_v3.csv,
-    z-scored against the 20 source lakes' stats, with per-component
-    missing bits; extended with the Ohio-only drain_area_sqmi static
-    covariate (0 + missing-bit for every non-Ohio target).
-  - GA/Ohio/Tolo edge-feature loaders per plan; GA attempts the xlsx
-    assets in the read-only Mac folder and falls back to haversine with a
-    loud warning if station-id alignment is not exact.
+  - No interpolation or calendar padding: panels carry explicit NaN. Windows are emitted only where a real target
+    observation exists at t+H for at least one horizon H.
+  - Each dynamic channel is exposed as an [x, mask, delta_t] triple, plus a training-split-only site/channel
+    climatology aligned to every window step (used by the decay input in model.py).
+  - chla_ugl only (chla_rfu excluded).
+  - Ohio: discharge_m3s is a dynamic channel; drain_area_sqmi is a static per-station covariate (log10 + z-score).
+  - GA: roster is all 24 stations (including 23362095; see GA_EXCLUDE_STATIONS below).
+  - Tolo: coordinates come from tolo_station_coords_v3.csv, never hardcoded.
+  - Static conditioning vector per site from site_descriptors_v3.csv, z-scored against the 20 source lakes' stats,
+    with per-component missing bits; extended with the Ohio-only drain_area_sqmi covariate (0 + missing bit for
+    every other target).
+  - Edge-feature loaders for GA/Ohio/Tolo; GA uses the directed link matrix in model_v3/assets/ and falls back to
+    haversine distances with a warning if station ids do not align exactly.
 """
 import re
 import warnings
@@ -66,7 +52,7 @@ def last_real_anchor(Xw, Mw, do_i, max_age):
     obs = np.where(has, np.nan_to_num(obs, nan=0.0), 0.0).astype(np.float32)
     return obs, has.astype(np.float32), age
 
-# --do-target vs_saturation/vs_saturation_seasonal (numpy, D9 data-side):
+# --do-target vs_saturation/vs_saturation_seasonal (numpy, data side):
 # Benson-Krause (1984) DOsat -- a numpy twin of losses.do_sat_torch, kept
 # manually in sync (same coefficients; see losses.py module docstring for
 # the derivation). Used ONLY here, to build the leak-free seasonal-
@@ -96,9 +82,8 @@ def do_sat_np(T_raw, S_raw=0.0):
 # targets -- verified against the v3 panel 2026-08-24: GA mask_frac 0.875
 # (17,572 real obs), Ohio 0.751 (18,336). It is all-NaN (mask 0) for the
 # source lakes and for Tolo/Mendota, which carry no discharge -- that is the
-# intended "graceful degradation" behavior under D9, not a bug. (Corrects an
-# earlier comment that wrongly said "all-NaN except Ohio".)
-# B3 (2026-08-21): par/phyco/fdom/chla_rfu added as INPUTS ONLY -- never
+# intended "graceful degradation" behavior with masked inputs, not a bug.
+# par/phyco/fdom/chla_rfu added as INPUTS ONLY -- never
 # targets (target_channels stays ("do","chla_ugl"), so chla_rfu's
 # instrument-relative scale never contaminates a label). Rationale: Mendota's
 # HF file carries chla_rfu/do/fdom/par/phyco/temp but the model was reading
@@ -108,7 +93,7 @@ def do_sat_np(T_raw, S_raw=0.0):
 # not a Mendota-only one. Absent columns become NaN with mask 0 in
 # build_station_panel_v3 -- graceful degradation, same as discharge_m3s.
 # Lake-file coverage: par 22/36, fdom 10/36, phyco 2/36, chla_rfu 2/36.
-# B3 fix A2 REVERTED 2026-08-21 (kept here as a documented negative result).
+# Negative result (kept as documentation):
 # Extending this list to 19 channels (adding ec, ph, turbidity, water_level_m,
 # precipitation_mm, secchi, nh4, no3, suspended_solids) HURT every target
 # except Tolo: Mendota DO 14d R2 0.614 -> 0.116 (RMSE 1.042 -> 1.578), GA 7d
@@ -121,9 +106,9 @@ DYN_COLS = ["do", "chla_ugl", "temp", "tn", "tp", "discharge_m3s",
             "par", "phyco", "fdom", "chla_rfu"]
 N_DYN = len(DYN_COLS)
 
-# Static conditioning vector (D8, arm c / global_cond): 3 site-descriptor
+# Static conditioning vector: 3 site-descriptor
 # z-scores + 3 missing bits + Ohio's drain_area_sqmi z-score + its missing
-# bit = 8 dims total. See DESIGN_DELTA.md "Conditioning vector layout".
+# bit = 8 dims total. 
 COND_DESC_COLS = ["temp_mean", "temp_seasonal_amp", "chla_ugl_log"]
 COND_DIM = 2 * len(COND_DESC_COLS) + 2  # 3 desc z + 3 miss + drain_area z + drain_area miss = 8
 
@@ -165,7 +150,7 @@ BUCKETS = {
 }
 SOURCE_LAKES = sorted({lk for lks in BUCKETS.values() for lk in lks})
 
-# CORRECTION 2026-08-19 (coordinator, mid-build): do NOT exclude 23362095.
+# Do NOT exclude 23362095.
 # Verified: the GA v3 file has exactly 24 stations including it, matching
 # the authors' 24-station count; 23362095 has 100% DO/TEMP/discharge
 # coverage (837/837 rows) and is a valid 9-digit USGS site number
@@ -174,7 +159,7 @@ SOURCE_LAKES = sorted({lk for lks in BUCKETS.values() for lk in lks})
 # CSV; nothing excluded.
 GA_EXCLUDE_STATIONS = set()
 
-# B3 fix B1: the DIRECTED river graph for the 24 GA stations. From the PGSTNN
+# The DIRECTED river graph for the 24 GA stations. From the PGSTNN
 # authors' code files; the station location info was extracted by this project's
 # team (see model_v3/assets/PROVENANCE.md). 24x24, only 29 finite cells (the real
 # channel links), each present in ONE direction only -- that one-way pattern
@@ -182,9 +167,8 @@ GA_EXCLUDE_STATIONS = set()
 # Used in build_edge_features_ga; if unreadable, GA falls back to the old
 # path and warns loudly that its direction channel is dead.
 #
-# OS-INDEPENDENCE (2026-08-24): resolved per-target and repo-relative, so a river
-# target supplies its own directed graph as assets/{name}_link_mtx_phy.xlsx and
-# the code is portable Mac<->Windows/lab-PC. No absolute platform paths.
+# Resolved per target and relative to the repository, so a river target supplies its
+# own directed graph as assets/{name}_link_mtx_phy.xlsx. No absolute platform paths.
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 
@@ -200,8 +184,7 @@ OHIO_CHAINS = [
 
 # ---------------------------------------------------------------------
 # Column normalization -- exact-alias map, built from directly inspecting
-# every all_wq_v3 CSV's header (see handoff-plan-B1.md verification notes;
-# columns were read from the actual files, not assumed).
+# every all_wq_v3 CSV's header (columns were read from the actual files, not assumed).
 # ---------------------------------------------------------------------
 COLUMN_ALIASES = {
     "do": ["do", "DO", "Dissolved Oxygen (mg/L)", "Dissolved_Oxygen_(mg/L)"],
@@ -211,12 +194,12 @@ COLUMN_ALIASES = {
     "tp": ["tp", "Total Phosphorus (µg/L)", "Total_Phosphorus_(µg/L)"],
     "discharge_m3s": ["discharge_m3s"],
     "datetime": ["datetime", "Dates", "date", "Date"],
-    # B2 round-2 fix 2 (B2_ROUND1_FINDINGS.md root cause 2): salinity, when
+    # salinity, when
     # present (Tolo's surface-row "Salinity (psu)" column). Absent for
     # every other target/source lake -- handled as S=0 downstream, never a
     # fabricated value (see build_station_panel_v3 / make_windows_v3).
     "salinity": ["salinity", "Salinity (psu)", "Salinity_(psu)", "Salinity"],
-    # B3 fix A2 (2026-08-21): feature parity. The Mendota fix (2 -> 6 input
+    # Feature parity. The Mendota fix (2 -> 6 input
     # variables) took its DO RMSE 1.482 -> 1.042 mg/L, beating the LakeBeD-US
     # benchmark of 1.40; the same starvation existed on every other target.
     # These are INPUTS ONLY -- target_channels stays ("do","chla_ugl").
@@ -231,7 +214,7 @@ COLUMN_ALIASES = {
     "suspended_solids": ["suspended_solids", "Suspended Solids (mg/L)",
                           "Suspended_Solids_(mg/L)"],
 }
-# chla_rfu is deliberately NEVER an alias target for chla_ugl (D9/plan item 1).
+# chla_rfu is deliberately NEVER an alias target for chla_ugl.
 
 
 def robust_map_v3(df):
@@ -261,7 +244,7 @@ def parse_datetime(df):
 
 
 def feature_engineer(df):
-    """day_sin/day_cos only -- no dt/ffill engineering (D9: no forward-fill
+    """day_sin/day_cos only -- no dt/ffill engineering (no forward-fill
     anywhere). dt is computed per-channel as delta_t in the panel builder.
     """
     df = df.copy()
@@ -280,10 +263,10 @@ def get_phys_dict(df):
 
 def load_lake_v3(dd, lid):
     """Load {lid}_LF_wq_v3.csv / {lid}_HF_wq_v3.csv, concatenate, dedupe by
-    calendar day (keep the row with fewer NaNs), same discipline as v2's
+    calendar day (keep the row with fewer NaNs), same discipline as the earlier version's
     load_lake but on v3 files/column names and with chla_rfu-only files
     contributing no chla_ugl column (so chla stays NaN there -- mask 0, no
-    fabricated labels, per plan item 1).
+    fabricated labels item 1).
     """
     dd = Path(dd)
     frames = []
@@ -348,7 +331,7 @@ def get_bucket(df):
 
 
 # ---------------------------------------------------------------------
-# D9: station panel builder -- explicit NaN, no fill, per-channel
+# station panel builder -- explicit NaN, no fill, per-channel
 # presence mask, train-split-only climatology.
 # ---------------------------------------------------------------------
 def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DYN_COLS,
@@ -365,12 +348,12 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
       M        [S, T, C]  presence mask, 1.0 = real observation
       dt       [S, T, C]  days since the last real observation of that
                            channel, per site; unbounded (capping to LOOKBACK
-                           happens at window time, D9 spec: "capped at
+                           happens at window time, "capped at
                            LOOKBACK, scaled /LOOKBACK")
       clim     [S, T, C]  per-site per-channel day-of-year MONTH
                            climatology mean, fit on train_frac of that
                            site's own timeline only (no test leakage --
-                           tests_smoke.py test_no_leakage checks this)
+                           )
       day_sin, day_cos [S, T]
       stations, dates
       impute_log: list of retrieved-candidate dicts (impute="retrieval"
@@ -451,7 +434,7 @@ def build_station_panel_v3(df_raw, station_col=None, train_frac=0.9, dyn_cols=DY
         else:
             X = impute_panel(X, M, all_dates, dyn_cols, impute, train_frac, gap_cap=gap_cap, clim=clim)
 
-    # B2 round-2 fix 2 (root cause 2): per-site salinity series, only when
+    # per-site salinity series, only when
     # the source file actually has a salinity column (Tolo). X_sal/M_sal
     # always exist (all-zero/all-0-mask when absent) so downstream code
     # (make_windows_v3) never needs an "is salinity present" branch --
@@ -490,7 +473,7 @@ def _compute_delta_t(M):
     """dt[s,t,c] = number of days since the last M==1 at (s,:,c); if none
     seen yet, dt = t (days since site's own record start), i.e. as if the
     "last obs" were day -1 -- large but finite. Unbounded here; the model
-    caps/scales it (per D9 spec, at window-consumption time).
+    caps/scales it (per spec, at window-consumption time).
     """
     S, T, C = M.shape
     dt = np.zeros((S, T, C), dtype=np.float32)
@@ -510,7 +493,7 @@ def _compute_delta_t(M):
 def _compute_climatology(X, M, all_dates, train_frac):
     """Per site per channel, month-of-year climatology mean, fit ONLY on
     the first train_frac (chronological) portion of that site's own
-    timeline (D9: "computed from that site's TRAIN split only"). Applied
+    timeline ("computed from that site's TRAIN split only"). Applied
     to every day (train and test) of that site's calendar -- the split
     boundary only gates which rows CONTRIBUTE to the mean, not which rows
     RECEIVE a climatology value.
@@ -537,9 +520,8 @@ def _compute_climatology(X, M, all_dates, train_frac):
 
 # ---------------------------------------------------------------------
 # --impute {ffill, linear, climatology, retrieval}: optional gap-filling
-# front-end on the daily panel, BEFORE windowing (handoff-plan.md
-# "retrieval-augmented gap-filling + classical interpolation comparison").
-# Reviewer objection was to NAIVE interpolation inventing smooth values and
+# front-end on the daily panel, BEFORE windowing.
+# The concern with NAIVE interpolation is inventing smooth values and
 # leaking across splits -- these modes stay leakage-safe: M/dt/clim (above)
 # are always computed from the RAW panel before any of this runs, fills are
 # gap-capped (default = that site/channel's own median inter-observation
@@ -671,7 +653,7 @@ def impute_panel(X, M, all_dates, dyn_cols, method, train_frac, gap_cap=None, cl
 # masked-MI, same spirit as the hybridgraph module's masked-cosine), and
 # cross-water-body: a Tolo query CAN retrieve from a NERRS estuary or a
 # GLOS river candidate -- that cross-site borrowing IS the spatial-
-# transfer claim (handoff-plan.md "Piece 2").
+# transfer claim.
 # ---------------------------------------------------------------------
 def _panel_segments(site_key, panel, dyn_cols, lb, stride=None, min_frac=0.3):
     """Slice one panel's X/M into fixed-length lb segments per station,
@@ -970,25 +952,25 @@ def impute_panel_retrieval(X, M, all_dates, archive, dyn_cols, k=3, gap_cap=None
 
 
 # ---------------------------------------------------------------------
-# D9: windows anchored on real observations only
+# windows anchored on real observations only
 # ---------------------------------------------------------------------
 def panel_to_ffill_compat(panel, real_M=None):
-    """`--missing ffill` ablation shim (D9 spec: "keep a --missing ffill
+    """`--missing ffill` ablation shim ("keep a --missing ffill
     compatibility mode ONLY as an ablation flag that reproduces v2
-    behavior; default is d9"). NOT a byte-identical replica of v2's
+    behavior; default is d9"). NOT a byte-identical replica of the earlier version's
     weight-graded (1.0 real / 0.3 physics-imputed / 0.0 no-data) scheme --
-    that scheme depended on v2's do_sat_np/chla_monod_np physics-imputation
-    functions, which D9 retires entirely. This shim instead:
+    that scheme depended on the earlier version's do_sat_np/chla_monod_np physics-imputation
+    functions, which this model does not use. This shim instead:
       - forward/back-fills X per site/channel over the whole calendar
-        (matches v2's ffill().bfill() discipline),
+        (matches the earlier version's ffill.bfill discipline),
       - sets M=1 (mask) wherever a fill exists (real or filled) and M=0
         only for a channel with ZERO real observations anywhere in that
-        site's timeline (nothing to fill from -- stays 0.0, same as v2's
+        site's timeline (nothing to fill from -- stays 0.0, same as the earlier version's
         fillna(0.0) tail case),
       - sets dt=0 everywhere fill succeeded (so DecayInput's decay math
         degenerates to x_in=x, i.e. the model does not distinguish real
         from filled under this flag -- the point of the ablation: does
-        the D9 masking/decay machinery matter at all, compared to just
+        the masking/decay machinery matter at all, compared to just
         pretending everything is real like v2 did).
     Returns a panel dict with the same keys/shapes as build_station_panel_v3
     output, so make_windows_v3 (with target_channels validity relaxed --
@@ -1009,7 +991,7 @@ def panel_to_ffill_compat(panel, real_M=None):
     dt_out = np.zeros((S, T, C), dtype=np.float32)  # degenerate: fill treated as "just observed"
     out = {"stations": panel["stations"], "dates": panel["dates"], "X": X, "M": M_out,
            "dt": dt_out, "clim": panel["clim"], "day_sin": panel["day_sin"], "day_cos": panel["day_cos"]}
-    # Salinity (B2 round-2 fix 2) is untouched by the ffill ablation -- it
+    # Salinity is untouched by the ffill ablation -- it
     # is not one of dyn_cols/DYN_COLS, just pass it through unchanged.
     for k in ("X_sal", "M_sal", "sal_median"):
         if k in panel:
@@ -1018,7 +1000,7 @@ def panel_to_ffill_compat(panel, real_M=None):
 
 
 def _site_salinity_at(panel, s, tc, want_valid):
-    """phys_S lookup helper (B2 round-2 fix 2): real salinity at (s, tc) if
+    """phys_S lookup helper: real salinity at (s, tc) if
     present, else that site's train-split median salinity, else 0.0 (the
     panel dict guarantees X_sal/M_sal/sal_median exist -- all-zero when the
     source file had no salinity column at all)."""
@@ -1040,7 +1022,7 @@ def _compute_seasonal_departure_climatology(panel, dyn_cols, train_frac):
     median_salinity_at_horizon)) -- so a train-split day's departure is
     DO_obs(that day) - DOsat(clim_temp at that day, site median salinity).
     Where a site has no real DO observation for a given month in its train
-    split, departure = 0.0 (no fabrication, per plan).
+    split, departure = 0.0 (no fabrication).
     Returns [S, 12] float32 array, month index 0=Jan .. 11=Dec.
     """
     S = panel["X"].shape[0]
@@ -1191,22 +1173,22 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
                      target_mode='point'):
     """Roll the panel into [B, S, L, C] windows.
 
-    window_mode="days" (default, UNCHANGED from round 1 -- byte-identical
-    behavior, see B2_ROUND1_FINDINGS.md / handoff-plan-B2fix.md fix 3): a
+    window_mode="days" (default, UNCHANGED from the original -- byte-identical
+    behavior, md fix 3): a
     window at lookback-end index i is emitted only if, for at least one
     horizon H, at least one of `target_channels` has a REAL (M==1, not
-    imputed/filled) observation at t = i + H (D9). No calendar-day
-    enumeration otherwise -- this replaces v2's make_windows_st, which
+    imputed/filled) observation at t = i + H. No calendar-day
+    enumeration otherwise -- this replaces the earlier version's make_windows_st, which
     emitted a window for every T-lb-Hmax+1 calendar position regardless of
     data presence.
 
-    window_mode="obs" (B2 round-2 fix 3, root cause 3 / user-flagged Tolo
-    sparsity): the lookback window is the last `lb` REAL observation days
+    window_mode="obs" (for sparsely sampled targets such as Tolo):
+    the lookback window is the last `lb` REAL observation days
     of the panel (calendar days where >=1 station has a real
     `target_channels` observation), not `lb` consecutive calendar days --
     see _make_windows_v3_obs for the full docstring.
 
-    window_mode="hybrid" (F2, B2_ROUND2_FINDINGS.md follow-up): anchor and
+    window_mode="hybrid": anchor and
     target selection are IDENTICAL to window_mode="days" (this function's
     "days" branch runs unchanged internally -- Tolo keeps its 234
     windows/33-36 test points). Only the ENCODER INPUT changes: per
@@ -1215,12 +1197,12 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
     left-padded with climatology+mask=0 rows if fewer than `lb` such rows
     exist -- see _make_windows_v3_hybrid for the full docstring.
 
-    Returns None if there are fewer than 10 valid windows (mirrors v2's
+    Returns None if there are fewer than 10 valid windows (mirrors the earlier version's
     guard), else a dict with X, M, dt, clim (all [B,S,L,C]), day_sin/cos
     [B,S,L], do_last_obs [B,S] (raw do value/NaN->0 at window's last input
     day, for the FD DO budget), y_do/y_chla/m_do/m_chla [B,S,H] (m = 1 iff
     that (station,horizon) target is a real observation), phys_T/TN/TP/S
-    [B,S,H] (physics covariates at t+H, salinity added B2 round 2 fix 2),
+    [B,S,H] (physics covariates at t+H, including salinity),
     dates [B], stations, target_channels used.
     """
     if window_mode == "obs":
@@ -1285,14 +1267,14 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
     phys_T = np.zeros((B, S, H), dtype=np.float32)
     phys_TN = np.zeros((B, S, H), dtype=np.float32)
     phys_TP = np.zeros((B, S, H), dtype=np.float32)
-    # phys_S: salinity at t+H (B2 round-2 fix 2), NOT gated by a presence
+    # phys_S: salinity at t+H, NOT gated by a presence
     # mask like T/TN/TP -- missing salinity falls back to the site's
     # train-split median (see _site_salinity_at), so the FD budget's
     # DOsat(T,S) always gets a value, freshwater (0) where there truly is
     # no salinity column anywhere.
     phys_S = np.zeros((B, S, H), dtype=np.float32)
     # Presence masks for the physics anchoring quantities themselves --
-    # per the coordinator's fPINNs-motivated clarification (Pang, Lu &
+    # following fPINNs (Pang, Lu &
     # Karniadakis, arXiv:1811.08967 sect. 1), the FD/saturation physics
     # terms must be evaluated ONLY where T (and, for the G term, TN/TP/
     # chla) are REAL observations, never at decay-imputed/climatology
@@ -1423,10 +1405,9 @@ def make_windows_v3(panel, lb=LOOKBACK, horizons=HORIZONS, target_channels=("do"
 
 
 # ---------------------------------------------------------------------
-# B2 round-2 fix 3 (root cause 3, user-flagged Tolo sparsity):
-# observation-based windows. B2_ROUND1_FINDINGS.md addendum item 2 --
+# Observation-based windows for sparse targets:
 # Tolo is sampled ~monthly, so a 14-CALENDAR-day lookback window (window_
-# mode="days") contains <=1 real observation; under D9 the encoder input
+# mode="days") contains <=1 real observation; with masked inputs the encoder input
 # for that window is almost entirely climatology/decay, not real data.
 # window_mode="obs" instead builds each window from the last `lb` REAL
 # observation DAYS of the panel (days where >=1 station has a real
@@ -1437,7 +1418,7 @@ def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
                           tol_daily, tol_sparse, sparse_threshold_days, target_mode='point'):
     """window_mode="obs" implementation.
 
-    Design (documented in DESIGN_DELTA.md, cites B2_ROUND1_FINDINGS.md):
+    Design:
       - The set of "real observation days" is PANEL-WIDE (a calendar day
         counts if ANY station in this panel has a real target_channels
         observation that day), not independently per-station. This keeps
@@ -1468,7 +1449,7 @@ def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
         days`=7, else tol=`tol_sparse`=5 for sparser (e.g. monthly) sites.
         This tolerance/spacing pair is returned in the output dict
         ("obs_tolerance_days", "obs_median_spacing_days") so run.py can
-        record it in the results-CSV header per target, per the plan.
+        record it in the results-CSV header per target.
       - Physics covariates (phys_T/TN/TP/S) are UNCHANGED from days mode:
         read at the EXACT calendar day anchor+H (not tolerance-shifted),
         masked by real-observation presence there (m_T/m_TN/m_TP) -- the
@@ -1632,7 +1613,7 @@ def _make_windows_v3_obs(panel, lb, horizons, target_channels, dyn_cols,
 
 
 # ---------------------------------------------------------------------
-# F2 (B2_ROUND2_FINDINGS.md follow-up): hybrid input window -- days-mode
+# Hybrid input window -- days-mode
 # anchors/targets, last-K-real-obs encoder input.
 # ---------------------------------------------------------------------
 def _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols, target_mode='point'):
@@ -1671,13 +1652,13 @@ def _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols, targ
     explicit outer cap keeps the stored array bounded; this does not
     change model.py's DecayInput, which applies its own separate, smaller
     LOOKBACK=14 cap internally regardless of what is passed in (model.py
-    is untouched by F2, per scope).
+    is unchanged by this mode).
 
     On a FULLY DENSE panel (every day a real obs day for every station,
     for every dyn_cols channel used by target_channels' presence test),
     "last lb real-obs days <= anchor" degenerates to exactly "the lb
     consecutive calendar days ending at the anchor" -- IDENTICAL to
-    window_mode="days" (tests_smoke.py test_window_hybrid_equivalence
+    window_mode="days" (
     checks this at 1e-6 atol, mirroring test_window_obs_equivalence's
     existing pattern for obs mode).
     """
@@ -1738,7 +1719,7 @@ def _make_windows_v3_hybrid(panel, lb, horizons, target_channels, dyn_cols, targ
 
 
 # ---------------------------------------------------------------------
-# D8: static conditioning vector
+# static conditioning vector
 # ---------------------------------------------------------------------
 def load_site_descriptors(desc_csv):
     df = pd.read_csv(desc_csv)
@@ -1747,7 +1728,7 @@ def load_site_descriptors(desc_csv):
 
 
 def fit_cond_stats(desc_df, source_site_ids):
-    """z-score stats fit on the 20 source lakes only (D8: 'z-scored with
+    """z-score stats fit on the 20 source lakes only ('z-scored with
     stats from the 20 source lakes')."""
     stats = {}
     sub = desc_df.loc[desc_df.index.intersection(source_site_ids)]
@@ -1777,7 +1758,7 @@ def fit_drain_area_stats(ohio_df):
 def cond_vector_for_site(desc_df, site_id, cond_stats, drain_area_sqmi=None, drain_area_stats=None):
     """Returns a COND_DIM-length float32 vector: [z1,z2,z3, miss1,miss2,miss3,
     drain_area_z, drain_area_miss]. Extrapolation beyond the 20-lake fit
-    range is allowed and expected (D8)."""
+    range is allowed and expected."""
     out = np.zeros(COND_DIM, dtype=np.float32)
     row = desc_df.loc[site_id] if site_id in desc_df.index else None
     for i, c in enumerate(COND_DESC_COLS):
@@ -1854,9 +1835,9 @@ def cond_vector_for_site_archetype(desc_df, site_id, cond_stats, morph_stats,
 
 
 # ---------------------------------------------------------------------
-# `--spatial hybridgraph` roster assembly (reviewer Point 3): node
+# `--spatial hybridgraph` roster assembly : node
 # features, mixed adjacency (A_phys / A_sim), and window->node-index
-# lookup for model.HybridGraphContext. See handoff-plan.md decisions 1-9
+# lookup for model.HybridGraphContext. 
 # and model.HybridGraphContext's docstring for the full design.
 # ---------------------------------------------------------------------
 
@@ -1978,11 +1959,10 @@ NODE_FEATURE_DIM = ARCHETYPE_COND_DIM + len(NODE_GEO_COLS) + len(NODE_HARMONIC_C
 
 
 # ---------------------------------------------------------------------
-# Round-2 fix (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md
-# addendum): the similarity graph must not compare nodes on WHETHER a
+# The similarity graph must not compare nodes on WHETHER a
 # field is missing (miss-flag columns) or on the archetype one-hot
 # (that is the archetype-restricted CANDIDATE rule's job, not the
-# cosine metric's). sim_feature_index() is the fixed column-index list
+# cosine metric's). sim_feature_index is the fixed column-index list
 # into a NODE_FEATURE_DIM-wide node_feats row that the SIMILARITY
 # metric is allowed to see: desc z (3) + drain z (1) + morphology z (4)
 # + geo (2) + harmonic (18) = 28 dims, in that order -- the SAME order
@@ -2009,8 +1989,8 @@ def sim_feature_index():
 
 def build_roster_valid_mask(desc_df, site_ids, cond_stats, morph_stats, geo_harm_raw,
                              drain_area_by_site=None, drain_area_stats=None):
-    """[N, len(sim_feature_index())] bool -- True where the corresponding
-    sim_feature_index() column is a REAL (non-missing) value for that node.
+    """[N, len(sim_feature_index)] bool -- True where the corresponding
+    sim_feature_index column is a REAL (non-missing) value for that node.
 
     Desc/drain/morphology validity is read off the SAME miss-flag columns
     cond_vector_for_site_archetype already computes (recomputed here per
@@ -2021,7 +2001,7 @@ def build_roster_valid_mask(desc_df, site_ids, cond_stats, morph_stats, geo_harm
     indistinguishable from a genuine zero z-score, so missingness must be
     read here, before that substitution.
 
-    Round-2 fix (HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md addendum): without
+    Round-2 fix: without
     this, build_roster_adjacency's cosine similarity treated "both nodes
     are missing the same field" as agreement, which is what drove Mendota's
     similarity edges to a buoy + two estuaries instead of any lake.
@@ -2058,13 +2038,12 @@ def build_roster_valid_mask(desc_df, site_ids, cond_stats, morph_stats, geo_harm
 
 
 # ---------------------------------------------------------------------
-# Round-2 fix (target morphology, plan item 4): a `--spatial hybridgraph`
+# Target morphology: a `--spatial hybridgraph`
 # loader for data/pretrain_pool_v1/target_station_morphology.csv (built
-# 2026-09-08 but never wired into the roster before this fix -- see
-# TARGET_MORPHOLOGY_PROVENANCE.md's 2026-09-09 addendum). Used ONLY at the
+# separately). Used ONLY at the
 # hybridgraph node-feature call sites in run.py's finetune_and_evaluate --
 # never merged into the desc_df used for the FiLM cond_vec / resolve_body_type
-# path, which stays byte-identical (plan: "FiLM descriptor path ... untouched").
+# path, which stays byte-identical.
 # ---------------------------------------------------------------------
 def load_target_morphology(csv_path):
     """Load target_station_morphology.csv, normalizing site_id to the
@@ -2172,11 +2151,9 @@ def build_roster_adjacency(node_feats, source_of_node, phys_edge_lookup=None, k=
     A_sim: kNN similarity, k=3, SYMMETRIZED (edge kept if either endpoint
       has the other in its top-k) -- this is what guarantees every node
       has neighbours regardless of source, fixing the S=1-at-pretraining
-      problem the other spatial arms could not escape (handoff-plan.md
-      decision 3).
+      problem the other spatial configurations could not escape.
 
-    ROUND-2 FIX (2026-09-09, HYBRIDGRAPH_CLAIM_VERDICT_2026-09-09.md
-    addendum): two additive, OPTIONAL changes, each gated on its own new
+    Two additive, OPTIONAL changes, each gated on its own new
     kwarg so a caller that passes NONE of them gets the exact prior
     behaviour byte-for-byte (unmasked cosine over every node_feats column,
     every other node a kNN candidate):
@@ -2184,7 +2161,7 @@ def build_roster_adjacency(node_feats, source_of_node, phys_edge_lookup=None, k=
       1. MASKED cosine (sim_mask AND valid_mask both required together --
          if either is None, cosine falls back to ALL node_feats columns,
          unmasked, exactly as before this fix). `sim_mask`: iterable of
-         column indices into node_feats (see sim_feature_index()) that
+         column indices into node_feats (see sim_feature_index) that
          participate in the similarity metric -- excludes every miss-flag
          column and the archetype one-hot, so two nodes that share ONLY
          "this field happens to be missing" no longer score as similar.
@@ -2293,7 +2270,7 @@ def windows_to_node_idx(lake_ids, roster_index, station_names=None):
     station_names: [B, S] (or [S], broadcast) of per-station site ids
     instead of lake_ids, and this returns int64 [B, S] -- one roster node
     PER STATION, since e.g. GA's 24 stations are 24 distinct graph nodes,
-    not one. (This generalizes the plan's `-> [B]` shorthand to S>1; at
+    not one. (This generalizes the `-> [B]` form to S>1; at
     S=1 the two forms are numerically identical after model.py's own
     broadcast -- see HybridGraphContext's docstring.)
 
@@ -2320,7 +2297,7 @@ def haversine_km(lat1, lon1, lat2, lon2):
 
 def build_edge_features_haversine(stations, coords=None):
     """[S, S, 2]: col0 = haversine_km/100, col1 = self-loop flag. Same as
-    v2's build_edge_features -- the default / fallback for every target."""
+    the earlier version's build_edge_features -- the default / fallback for every target."""
     S = len(stations)
     dist = np.zeros((S, S), dtype=np.float32)
     if coords:
@@ -2344,8 +2321,7 @@ def coords_from_columns(df, station_col, lat_col, lon_col):
 
 def build_edge_features_tolo(stations, coords_csv):
     """[S, S, 3]: haversine_km/100, self-loop flag, along-transect distance
-    proxy (same as haversine here -- TM3-TM6-TM8 is effectively 1-D, per
-    plan)."""
+    proxy (same as haversine here -- TM3-TM6-TM8 is effectively 1-D)."""
     df = pd.read_csv(coords_csv)
     coords = {str(r["station"]): (float(r["lat"]), float(r["lon"])) for _, r in df.iterrows()}
     base = build_edge_features_haversine(stations, coords)  # [S,S,2]
@@ -2381,10 +2357,9 @@ def build_edge_features_ohio(stations, coords, drain_area_by_station):
 def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None,
                             link_mtx_xlsx=None):
     """GA (and any river target with a directed link matrix). `stations` is the
-    panel's full 24-station roster (23362095 included -- coordinator
-    correction 2026-08-19, GA_EXCLUDE_STATIONS is empty).
+    panel's full 24-station roster (23362095 included; GA_EXCLUDE_STATIONS is empty).
 
-    OS-INDEPENDENCE / CONTROL-FLOW DECOUPLE (2026-08-24):
+    Control flow:
     The directed link matrix (`link_mtx_xlsx`, default the repo-relative
     assets/GA_link_mtx_phy.xlsx) is the PRIMARY source of direction/connectivity
     and of on-link distance. It is now read INDEPENDENTLY of the flowpath/
@@ -2392,7 +2367,7 @@ def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None,
     to haversine before the link matrix is tried. When the link matrix loads and
     covers the roster, the flowpath/adjacency assets are not needed at all (they
     only ever fed the legacy fallback distance), so with just the link matrix the
-    output is byte-identical to the old Mac "directed" result.
+    output is the "directed" result.
 
     Returns (edge_array [S,S,4]: distance_km/100 (link-matrix metres on real
     channel links, else haversine), connected flag (1 on a real link),
@@ -2436,10 +2411,10 @@ def build_edge_features_ga(stations, flowpath_xlsx, adjacency_xlsx, coords=None,
         # machine. The link matrix (below) carries direction + on-link distance.
         status_fp = False
         warnings.warn(f"GA flowpath/adjacency optional assets unreadable ({e}); "
-                      "using link matrix + haversine (this is expected off the Mac).")
+                      "using link matrix + haversine (expected when the optional assets are absent).")
 
     # ------------------------------------------------------------------
-    # B3 fix B1 (2026-08-21): REAL flow direction.
+    # REAL flow direction.
     #
     # The old code derived direction by comparing adj[i,j] with adj[j,i],
     # but GA_adjacency_trueHydroseq_24km_joined.xlsx is SYMMETRIC BINARY

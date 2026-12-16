@@ -1,4 +1,4 @@
-"""CPU tests for model_v3/msaug.py (Step 2.6).
+"""CPU tests for model_v3/msaug.py .
 
     python model_v3/tests_msaug.py [diel_dir]
 

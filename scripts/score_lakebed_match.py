@@ -1,11 +1,11 @@
-"""Score the LakeBeD-US-matched Mendota runs the way LakeBeD reports them.
+"""Score the Mendota runs made under the LakeBeD-US protocol the way LakeBeD-US reports them.
 
 LakeBeD-US (McAfee et al. 2025, ESSD 17:3141, Sec. 4.1, Table 12): surface DO (1 m buoy), daily median, 21-day look-back,
 14-day horizon, RMSE in mg/L "masked" (only days with an observation) and averaged over the whole horizon window,
-testing split RMSE 1.40 +/- 0.09 mg/L. Evidence: data_build/reference/lakebed_depth_2026-12-03/mcafee2025_pdftotext.txt.
+testing split RMSE 1.40 +/- 0.09 mg/L.
 
-Ours: arms C_satcap_lakebed (target augmentation OFF) and ta_satcap_lakebed (current algorithm, ON), batch algo
-(scripts/run_local_gpu.py). Per seed: one RMSE over every (test origin, H=1..14) cell with a real DO observation =
+Ours: configurations C_satcap_lakebed (target augmentation off) and ta_satcap_lakebed (target augmentation on),
+defined in scripts/run_local_gpu.py. Per seed: one RMSE over every (test origin, H=1..14) cell with a real DO observation =
 the masked window-average RMSE. Also R2 = NSE and KGE on the same pooled cells, and per-H values.
 
 Usage: python scripts/score_lakebed_match.py [preds_dir]   (default results/v3_rerun/algo_v1/gpu/preds)
@@ -20,8 +20,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
 from results_tables import score  # noqa: E402
 
-ARMS = {'ta_satcap_lakebed': 'PISTNN + HAR target augmentation (current algorithm)',
-        'C_satcap_lakebed': 'PISTNN, augmentation off'}
+ARMS = {'ta_satcap_lakebed': 'Our model, target augmentation on',
+        'C_satcap_lakebed': 'Our model, target augmentation off'}
 LAKEBED = 'LakeBeD-US seq2seq LSTM (McAfee et al. 2025, Table 12, testing): RMSE 1.40 ± 0.09 mg/L'
 
 

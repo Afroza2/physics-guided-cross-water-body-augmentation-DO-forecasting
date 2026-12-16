@@ -8,7 +8,7 @@ Each source -> harmonized/<site_id>.csv with columns [date] + 10 channels.
 Also writes harmonized/_manifest.csv (site_id, body_type, climate, n_days, coverage).
 
 Landed sources handled here: NWIS (warm river), GLOS obs_117 (temperate river),
-FCR (reservoir). NERRS added once its raw files land (see harmonize_nerrs()).
+FCR (reservoir). NERRS added once its raw files land (see harmonize_nerrs).
 Run: codebase/.venv/bin/python harmonize.py
 """
 import os, glob
@@ -22,7 +22,7 @@ os.makedirs(OUT, exist_ok=True)
 
 CHANNELS = ["do","chla_ugl","temp","tn","tp","discharge_m3s","par","phyco","fdom","chla_rfu"]
 
-# Date policy (user 2026-08-28): NATIVE per-site spans (options 1+3). New diverse
+# Date policy: NATIVE per-site spans (options 1+3). New diverse
 # sources naturally fall in 2020-2026; LakeBed keeps its native range as backbone.
 # No strict clip -- 14-day windows are era-independent. Optional guard rails only.
 DATE_MIN = pd.Timestamp("2000-01-01")  # loose sanity bounds, not an alignment clip
@@ -167,7 +167,7 @@ def harmonize_nerrs(rows):
                  and "wq" in os.path.basename(f)[3:8].lower()
                  and "nut" not in os.path.basename(f).lower())
     if not files:
-        print("  no raw/nerrs WQ files yet, skip (drop GTM/MAR/HEE *WQ*.csv there + rerun)")
+        print("  no raw/nerrs WQ files yet, skip (drop GTM/MAR/HEE *WQ*.csv there and run again)")
         return
     # group multi-year files per station code (first 7 chars, e.g. gtmpcwq)
     from collections import defaultdict
@@ -232,7 +232,7 @@ def harmonize_lakebed(rows):
         _write(f"lakebed_{code}",daily,"lake","",rows)
 
 # ---------- static descriptors + partition assignment ----------
-# THERMAL CLASSIFICATION -- manuscript AI_Engineering_journal_Draft §3.3.1:
+# THERMAL CLASSIFICATION:
 # metric = Ts(90), the 90th percentile of observed surface water temperature over the
 # record (upper-tail thermal exposure, cited climate-extreme metric [38]). NOT the mean.
 # Cuts: Cold Ts90<4 | Cool 4<=Ts90<25 | Warm 25<=Ts90<28 | Hot Ts90>=28. (deg C)
@@ -287,7 +287,7 @@ def main():
     man2=man.drop(columns=["climate"]).merge(
         desc[["site_id","ts90","temp_mean","mean_tp","chla_median","climate","trophic"]],
         on="site_id",how="left")
-    # PARTITION AXES (user decision 2026-08-28): body_type x thermal (Ts90). Trophic is
+    # PARTITION AXES : body_type x thermal (Ts90). Trophic is
     # NOT a partition key -- it stays a static/conditioning feature (kept in descriptors),
     # available cross-type where TP exists (lakes, Tolo target). This makes the estuary TP
     # gap irrelevant to grouping: Tolo (estuary|Hot) matches GTM/MAR (estuary|Hot) by

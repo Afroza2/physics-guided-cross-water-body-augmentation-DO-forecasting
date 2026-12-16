@@ -21,7 +21,7 @@ BASE = "https://waterservices.usgs.gov/nwis"
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "pistnn-data-build"})
+    req = urllib.request.Request(url, headers={"User-Agent": "do-forecasting-data-build"})
     for attempt in range(4):
         try:
             return urllib.request.urlopen(req, timeout=180).read()

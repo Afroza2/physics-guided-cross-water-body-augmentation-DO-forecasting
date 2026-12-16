@@ -6,7 +6,7 @@ Geography + connectivity audit of the FOUR target water bodies
 how far apart, and are they hydrologically connected?
 
 Every fact carries a provenance string naming the file it came from, so
-the user can verify each one independently.
+each one can be verified independently.
 
 Compute: pandas only, CPU, seconds. No GPU.
 
@@ -388,10 +388,8 @@ L.append("**Source:** Deng, T., Duan, H.-F., Keramat, A. (2022), *Spatiotemporal
          "Department marine water quality data, https://epic.epd.gov.hk/EPICRIVER/marine/?lang=en "
          "(manuscript reference [49]). Both are public.\n")
 L.append("**Correction applied — this was a real error.** `Tolo_1997_2004_wq_v1.csv` has no lat/lon "
-         "columns, so the project had been using coordinates hardcoded at "
-         "`codebase/PISTNN-tolo/pistnn_with_context.py:363-366` (the same script that produced the "
-         "discredited PGSTNN baseline), later copied into `model_v2/data.py` labelled 'verified' "
-         "when no source had been checked. Those values are wrong by:\n")
+         "columns, so coordinates had been hardcoded in an earlier script "
+         "without a checked source. Those values are wrong by:\n")
 for st in ["TM3", "TM6", "TM8"]:
     la, lo = TOLO_COORDS[st]
     ola, olo = TOLO_COORDS_OLD[st]

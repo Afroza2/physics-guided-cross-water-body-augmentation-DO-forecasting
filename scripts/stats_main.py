@@ -8,9 +8,9 @@ metric and of the difference A - B, and a two-sided bootstrap p (2 x share of re
 crosses 0). Metrics: RMSE (mg/L), R2 = NSE, KGE (Gupta 2009), from day-level sufficient statistics.
 
 Comparisons:
-  1. GA, current algorithm (ta_satcap_pool2) vs PGSTNN 500 ep best-val (fair), per H, on the 43,473 shared cells.
-  2. GA, augmentation ON vs OFF (ta_satcap_pool2 vs C_satcap_pool2), same cells.
-  3. Mendota, LakeBeD-US-matched protocol, ON vs OFF, H 1-14 pooled; plus our RMSE CI vs LakeBeD's 1.40 mg/L.
+  1. GA, our model with target augmentation vs PGSTNN 500 ep best-val (fair), per H, on the 43,473 shared cells.
+  2. GA, target augmentation on vs off, same cells.
+  3. Mendota, LakeBeD-US protocol, on vs off, H 1-14 pooled; plus our RMSE CI vs LakeBeD's 1.40 mg/L.
 
 Output: results/stats_main/STATS_MAIN.md, stats_main.csv
 """
@@ -22,7 +22,7 @@ import pandas as pd
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
-from compare_pgstnn_algo import CELLS, KEY, PG_SEEDS, PGSTNN, PISTNN, SEEDS, read_pistnn  # noqa: E402
+from compare_pgstnn import CELLS, KEY, PG_SEEDS, PGSTNN, OUR_MODEL, SEEDS, read_model_preds  # noqa: E402
 
 OUT = REPO / 'results/stats_main'
 B, BLOCK, RNG = 2000, 14, 0
@@ -96,10 +96,10 @@ def pgstnn_frames(pat, key, c0):
     return frames
 
 
-def pistnn_frames(pat, c0):
+def model_frames(pat, c0):
     out = []
     for s in SEEDS:
-        m = c0.merge(read_pistnn(str(pat).format(s=s)).drop(columns='do_obs'), on=KEY, how='left')
+        m = c0.merge(read_model_preds(str(pat).format(s=s)).drop(columns='do_obs'), on=KEY, how='left')
         assert m.do_pred.notna().all()
         out.append(m)
     return out
@@ -109,20 +109,20 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(RNG)
     rows = []
-    c0 = read_pistnn(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
-    names = list(PISTNN)
-    ta, off = pistnn_frames(PISTNN[names[0]], c0), pistnn_frames(PISTNN[names[1]], c0)
+    c0 = read_model_preds(CELLS / 'abl_C_satcap_s1337_GA.csv')[KEY + ['do_obs']]
+    names = list(OUR_MODEL)
+    ta, off = model_frames(OUR_MODEL[names[0]], c0), model_frames(OUR_MODEL[names[1]], c0)
     pgn = list(PGSTNN)[0]
     pg = pgstnn_frames(*PGSTNN[pgn], c0)
-    print(f'[stats] GA: {len(c0)} shared cells; PISTNN 5 seeds, PGSTNN 6 seeds; B={B}, block={BLOCK} days')
+    print(f'[stats] GA: {len(c0)} shared cells; our model 5 seeds, PGSTNN 6 seeds; B={B}, block={BLOCK} days')
     for h in [1, 3, 5, 7, 14]:
         sel = lambda fs: [f[f.H == h] for f in fs]  # noqa: E731
-        rows += compare(f'GA H{h}: algorithm vs PGSTNN', 'PISTNN (aug ON)', sel(ta), pgn, sel(pg), rng)
+        rows += compare(f'GA H{h}: algorithm vs PGSTNN', 'Our model (target augmentation)', sel(ta), pgn, sel(pg), rng)
         rows += compare(f'GA H{h}: aug ON vs OFF', 'aug ON', sel(ta), 'aug OFF', sel(off), rng)
     pdir = REPO / 'results/v3_rerun/algo_v1/gpu/preds'
     me = {a: [pd.read_csv(f, parse_dates=['forecast_day']).dropna(subset=['do_obs', 'do_pred'])
               for f in sorted(pdir.glob(f'abl_{a}_s*_Mendota.csv'))] for a in ['ta_satcap_lakebed', 'C_satcap_lakebed']}
-    print(f'[stats] Mendota LakeBeD-matched: {len(me["ta_satcap_lakebed"])} / {len(me["C_satcap_lakebed"])} seeds')
+    print(f'[stats] Mendota, LakeBeD-US protocol: {len(me["ta_satcap_lakebed"])} / {len(me["C_satcap_lakebed"])} seeds')
     rows += compare('Mendota H1-14 pooled (LakeBeD protocol): aug ON vs OFF', 'aug ON', me['ta_satcap_lakebed'],
                     'aug OFF', me['C_satcap_lakebed'], rng, ref_rmse=1.40)
     r = pd.DataFrame(rows)

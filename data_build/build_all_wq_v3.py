@@ -1,8 +1,7 @@
 """
 build_all_wq_v3.py
 -------------------
-Build the corrected dataset all_wq_v3, per project-memory/REDESIGN_PLAN_2026-08-19.md
-(decisions D2, D3, D6, D8) and the Phase-A handoff plan (2026-08-19).
+Build the corrected dataset all_wq_v3.
 
 Fixes over all_wq_v1 (data_build/build_lakebed_wq_v1.py):
   1. Unit-aware chlorophyll: "chla" is split into chla_rfu / chla_ugl before
@@ -18,7 +17,7 @@ Fixes over all_wq_v1 (data_build/build_lakebed_wq_v1.py):
 Read-only source data:
   ./raw/codebase/knb-lter-ntl.435.1/  (LakeBeD parquet + Lake_Info.csv)
 Reference (read-only, not modified):
-  data_build/build_lakebed_wq_v1.py            -- lake list / LF_SOURCE / hf_files_for() reused
+  data_build/build_lakebed_wq_v1.py            -- lake list / LF_SOURCE / hf_files_for reused
   data_build/reference/usgs_ohio/ohio_station_metadata_usgs_2026-08-19.csv
 
 All outputs go under this repo's data/all_wq_v3/ and data_build/reference/usgs_ohio/dv_2020_2024/.
@@ -341,7 +340,7 @@ def build_hf_files():
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Ohio rebuild from USGS
+# : Ohio rebuild from USGS
 # ---------------------------------------------------------------------------
 OHIO_PARAMS = {
     "00300": "do",
@@ -360,7 +359,7 @@ def fetch_ohio_site(site_no):
         "&parameterCd=00300,00010,00060,00095,00400&statCd=00003"
     )
     raw_path = OHIO_RAW_DIR / f"{site_no}.rdb"
-    req = urllib.request.Request(url, headers={"User-Agent": "PISTNN-v3-build/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "do-forecasting-data-build/1.0"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     raw_path.write_text(raw)
@@ -673,7 +672,6 @@ def write_provenance():
 
 Built by: `data_build/build_all_wq_v3.py`
 Build date: {FETCH_DATE}
-Decision doc: `project-memory/REDESIGN_PLAN_2026-08-19.md` (decisions D2, D3, D6, D8)
 
 ## Sources
 
@@ -692,7 +690,7 @@ Decision doc: `project-memory/REDESIGN_PLAN_2026-08-19.md` (decisions D2, D3, D6
 | File | Produced by | Notes |
 |---|---|---|
 | `{{lake}}_LF_wq_v3.csv`, `{{lake}}_HF_wq_v3.csv` | `build_all_wq_v3.py` Step 1 | Same lakes/LF-source-map/HF-file-map as v1 (`build_lakebed_wq_v1.py`). Adds unit-split chla (`chla_rfu`/`chla_ugl`), sentinel + physical-bounds filtering before aggregation. |
-| `Ohio_wq_v3.csv` | `build_all_wq_v3.py` Step 2 | Rebuilt from USGS NWIS dv service, {OHIO_START}..{OHIO_END}, all 14 stations on one common range (D6). Adds `discharge_cfs`/`discharge_m3s` (param 00060). |
+| `Ohio_wq_v3.csv` | `build_all_wq_v3.py` | Rebuilt from USGS NWIS dv service, {OHIO_START}..{OHIO_END}, all 14 stations on one common range. Adds `discharge_cfs`/`discharge_m3s` (param 00060). |
 | `GA_stations_daily_wq_v3.csv` | `build_all_wq_v3.py` Step 3 | Byte-identical copy of `data/all_wq_v1/GA_stations_daily_wq_v1.csv` — GA data unchanged in v3. |
 | `Tolo_1997_2004_wq_v3.csv` | `build_all_wq_v3.py` Step 3 | Byte-identical copy of `data/all_wq_v1/Tolo_1997_2004_wq_v1.csv` — Tolo WQ data unchanged in v3. |
 | `Tolo_2016_2022_wq_v3.csv` | `build_all_wq_v3.py` Step 3 | Byte-identical copy of `data/all_wq_v1/Tolo_2016_2022_wq_v1.csv` — Tolo WQ data unchanged in v3. |
@@ -703,7 +701,7 @@ Decision doc: `project-memory/REDESIGN_PLAN_2026-08-19.md` (decisions D2, D3, D6
 ## Byte-copy verification
 
 `Tolo_1997_2004_wq_v3.csv`, `Tolo_2016_2022_wq_v3.csv`, `GA_stations_daily_wq_v3.csv`
-are `dst.write_bytes(src.read_bytes())` copies of the corresponding `all_wq_v1` files —
+are `dst.write_bytes(src.read_bytes)` copies of the corresponding `all_wq_v1` files —
 no transformation applied. Verify with:
 ```
 cmp data/all_wq_v1/Tolo_1997_2004_wq_v1.csv data/all_wq_v3/Tolo_1997_2004_wq_v3.csv

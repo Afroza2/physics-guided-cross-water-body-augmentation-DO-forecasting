@@ -1,13 +1,13 @@
 """NEON challenge comparison over three test years (2023, 2024, 2025), LIRO and PRPO, daily surface DO.
 
 Sources
-- 2023: challenge = Zenodo 11087208 scores (as in neon_challenge_compare.py); ours = fix_neon_v1 C_satcap_neon_imp0
+- 2023: challenge = Zenodo 11087208 scores (as in neon_challenge_compare.py); ours = C_satcap_neon_imp0
   (targets LIRO, PRPO; test issue days 2022-10..2023-10).
 - 2024 / 2025: challenge = live EFI scores, data/external/neon_challenge_live_2026-12-11/scores_LIRO_PRPO.parquet
-  (data_build/fetch_neon_scores_live.py); ours = neon_years_v1 C_satcap_neonyr_imp0 (targets LIRO24/PRPO24, LIRO25/PRPO25).
+  (data_build/fetch_neon_scores_live.py); ours = C_satcap_neonyr_imp0 (targets LIRO24/PRPO24, LIRO25/PRPO25).
   Model "NULL" (2.6 GB file, forecasts end 2024-07-18) was not fetched; see fetch listing.
 Our test windows do not overlap across years, so each (site, issue day, H) cell belongs to one year.
-Matching and metrics as in neon_challenge_compare.py, with two fixes found 2026-12-11:
+Matching and metrics as in neon_challenge_compare.py, with two corrections:
 (1) the challenge 'observation' column is not one series: models were scored at different times against NEON data that
 was later revised (763 of 1,631 LIRO/PRPO days carry >1 distinct observation across models; e.g. cb_f1 LIRO 2024-04-01
 7.37 vs current 11.07 mg/L). Every model AND ours is therefore scored against ONE observation per day: the current
@@ -17,7 +17,7 @@ competitor per site x H is the model with the largest (our RMSE - its RMSE) on t
 >= MIN_N shared cells. Bootstrap = stats_main.compare (block 14 d, B=2000, rng seed 0).
 Out: results/neon_benchmark_v1/multiyear_{table,bootstrap_vs_best,by_year,reference}.csv
 Reference rows: challenge climatology (point = mean) and persistenceRW (point = MEDIAN: its ensemble mean is broken by
-runaway random-walk members, up to 341 mg/L on PRPO; see project-memory/STATUS_2026-12-11.md).
+runaway random-walk members, up to 341 mg/L on PRPO).
 """
 import os, sys
 from pathlib import Path
@@ -35,8 +35,8 @@ SRC = {2023: (ROOT / 'results/v3_rerun/fix_neon_v1/gpu/preds', 'abl_C_satcap_neo
        2024: (ROOT / 'results/v3_rerun/neon_years_v1/gpu/preds', 'abl_C_satcap_neonyr_imp0', '24'),
        2025: (ROOT / 'results/v3_rerun/neon_years_v1/gpu/preds', 'abl_C_satcap_neonyr_imp0', '25')}
 MIN_N = 30
-# Optional (2026-12-15): NEON_ARM=<arm> scores another 2023 arm (e.g. ta_T05_neon_imp0 = 5 % data) against the same
-# challenge cells; outputs go to results/neon_benchmark_v1/arm_<arm>/. Default (unset) = unchanged behaviour.
+# Optional: NEON_ARM=<configuration> scores another 2023 configuration (e.g. ta_T05_neon_imp0 = 5 % data) against the
+# same challenge cells; outputs go to results/neon_benchmark_v1/arm_<configuration>/. Default (unset) = unchanged.
 if os.environ.get('NEON_ARM'):
     _a = os.environ['NEON_ARM']
     _d = 'fix_neon_v1' if ('satcap' in _a or 'T05' in _a) else 'neon_low_v1'

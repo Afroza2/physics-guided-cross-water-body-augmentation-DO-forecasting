@@ -1,5 +1,5 @@
 """
-model_v3/haraug.py -- HAR-aug: hierarchical anomaly-AR augmentation (design: project-memory/2026-12-02_haraug_design.md).
+model_v3/haraug.py -- hierarchical anomaly-AR augmentation: hierarchical anomaly-AR augmentation.
 
 Per site s:
   1. base_s(t) = DOsat(T_t, S) + d_s(month(t)),  d_s(m) = monthly mean of (DO - DOsat(T)); S = salinity at estuaries else 0.
@@ -318,7 +318,7 @@ def _log_fallbacks(sid, par, log):
 
 
 def make_synthetic_sites(real_dfs, partition_map, body_types, copies=2, seed=0, log=print, cells=None, pmax=PMAX):
-    """HAR-aug synthetic pool sites, same return schema as msaug.make_synthetic_sites: (list of dicts with keys
+    """hierarchical anomaly-AR augmentation synthetic pool sites, same return schema as msaug.make_synthetic_sites: (list of dicts with keys
     site_id, df, parent, kind, partition, descriptors; per-site log DataFrame). cells: optional body_type set."""
     rng = np.random.default_rng(seed + 15485863)
     cells = None if not cells else {str(c).lower() for c in cells}

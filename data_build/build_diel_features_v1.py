@@ -1,5 +1,5 @@
 """
-build_diel_features_v1.py  (2026-11-20, Step 2 decision 2)
+build_diel_features_v1.py  (2026-11-20, decision 2)
 -----------------------------------------------------------
 Within-day DO / temperature features for the opt-in --diel-features input channels:
     do_max, do_min, do_range, temp_max, temp_min, temp_range   (per site, per LOCAL STANDARD TIME day)
@@ -14,7 +14,7 @@ Targets: from each target's own raw sub-daily readings. Rule for targets (nothin
   of the first protocol-v1 test window (run.test_period_bounds with the BASE settings).
   GA: PGSTNN figshare 15-min xlsx (read-only), US/Eastern wall clock -> UTC-5.
   Ohio, Cahaba: NWIS IV (data_build/reference/nwis_iv_ohio_cahaba_2026-11-19), tz_cd -> EST / CST.
-  Mendota: LakeBeD HF parquet (read-only, Mac only), depth 1.0 m (the ME_HF builder's depth), UTC -> UTC-6.
+  Mendota: LakeBeD HF parquet (raw, read-only), depth 1.0 m (the ME_HF builder's depth), UTC -> UTC-6.
   Tolo: no sub-daily data -> no file (channels stay NaN).
 Each feature at day t is computed from day t's readings only.
 Output: data/diel_features_v1/<key>.csv with columns date, station, <6 features>; key = pool site id or

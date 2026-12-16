@@ -1,21 +1,21 @@
-"""PGSTNN on the shared task: daily GA data, forecasts out to 14 days, scored on PISTNN's GA test cells.
+"""PGSTNN on the shared task: daily GA data, forecasts out to 14 days, scored on our model's GA test cells.
 
-    python scripts/pgstnn_shared_task.py --work <dir outside OneDrive>
+    python scripts/pgstnn_shared_task.py --work <scratch dir>
         -> results/baseline_pgstnn_clean/shared_task/{metrics_by_run.csv, metrics_mean_sd.csv, SHARED_TASK.md,
            build_log.txt, preds/*.npz}
 
 The author's model code (baseline_pgstnn/, identical to PGSTNNcode&data/codes/) is executed UNCHANGED with
 runpy; only command-line arguments differ from the defaults: --out_len 14, --in_len, --tr, --seed.
 Everything else is the author default (lr 1e-3, hidden 16, batch 64, epochs 100, fr 0.2, alpha 1, beta 1,
-delta 0.8, speed 2 — speed has no effect, see project-memory/2026-12-01_pgstnn_clean_rerun_plan.md).
+delta 0.8, speed 2 — speed has no effect in the author code).
 
 Data: data/all_wq_v3/GA_stations_daily_wq_v3.csv -> arrays in the author's layout (time, feature, station),
 features DO, TEMP, EC, PH, gage height (water_level_m), stations in link-matrix order, gaps filled by linear
 interpolation and x min-max scaled per feature over the whole record, both as in the author's
 data_preprocess.py. One padding row is appended because the author's window loop drops the last window.
 
-Test cells = PISTNN's: origin days 2021-04-03 .. 2022-04-02, target = origin + H, H in 1,3,5,7,14, scored only
-where PISTNN has a real DO observation (do_obs of the C_satcap prediction files). Training windows are those
+Test cells = those of our model: origin days 2021-04-03 .. 2022-04-02, target = origin + H, H in 1,3,5,7,14, scored only
+where our model has a real DO observation (do_obs of the C_satcap prediction files). Training windows are those
 whose last target day is on or before 2021-04-03, so no test-period label is trained on.
 
 Two training set-ups x three ways of choosing the epoch (the author's code reports the epoch with the lowest
@@ -50,8 +50,8 @@ CELLS = REPO / 'results/lab_pc_2026-11-20/inputs/lab-gpu-results_76a7f4e'
 OUT = REPO / 'results/baseline_pgstnn_clean/shared_task'
 FEATS = ['DO', 'TEMP', 'EC', 'PH', 'water_level_m']
 HS, OUT_LEN, TEST0 = [1, 3, 5, 7, 14], 14, '2021-04-03'
-SEEDS = [2022, 1337, 42, 123, 7, 2024]      # author's seed + PISTNN's five
-PISTNN_SEEDS = [1337, 42, 123, 7, 2024]
+PG_SEEDS = [2022, 1337, 42, 123, 7, 2024]      # author's seed + our five
+SEEDS = [1337, 42, 123, 7, 2024]
 
 
 def build(work):
@@ -101,8 +101,8 @@ def run_author(work, in_len, train_size, n_rows, seed, epochs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--work', required=True, help='scratch folder outside OneDrive (rebuilt each run)')
-    ap.add_argument('--in-lens', default='12,14', help='12 = author default; 14 = PISTNN lookback')
+    ap.add_argument('--work', required=True, help='scratch folder (rebuilt each run)')
+    ap.add_argument('--in-lens', default='12,14', help='12 = author default; 14 = our lookback')
     ap.add_argument('--epochs', type=int, default=100, help='100 = author default')
     ap.add_argument('--setups', default='train_all,train_val', help='subset of train_all,train_val')
     args = ap.parse_args()
@@ -117,13 +117,13 @@ def main():
     idx, stations, log = build(work)
     T, n_rows = len(idx), len(idx) + 1
     o0 = idx.get_loc(pd.Timestamp(TEST0))
-    cells = {s: pd.read_csv(CELLS / f'abl_C_satcap_s{s}_GA.csv', dtype={'station': str}, parse_dates=['forecast_day']) for s in PISTNN_SEEDS}
-    c0 = cells[PISTNN_SEEDS[0]][['forecast_day', 'station', 'H', 'do_obs']].assign(station=lambda x: x.station.astype(int))
+    cells = {s: pd.read_csv(CELLS / f'abl_C_satcap_s{s}_GA.csv', dtype={'station': str}, parse_dates=['forecast_day']) for s in SEEDS}
+    c0 = cells[SEEDS[0]][['forecast_day', 'station', 'H', 'do_obs']].assign(station=lambda x: x.station.astype(int))
     (OUT / 'preds').mkdir(parents=True, exist_ok=True)
     rows = []
-    for s, c in cells.items():            # PISTNN reference on the same cells
+    for s, c in cells.items():            # our model on the same cells
         for h, gg in c.groupby('H'):
-            rows.append(dict(model='PISTNN C_satcap', in_len=14, setup='', selection='val early stop', seed=s, epoch=np.nan,
+            rows.append(dict(model='Our model (C_satcap)', in_len=14, setup='', selection='val early stop', seed=s, epoch=np.nan,
                              H=int(h), **score(gg.do_obs, gg.do_pred)))
     for in_len in [int(v) for v in args.in_lens.split(',')]:
         n_pre = o0 - in_len - OUT_LEN + 2                       # windows whose last target day <= 2021-04-03
@@ -133,7 +133,7 @@ def main():
         for setup, train_size in (('train_all', n_pre), ('train_val', n_tr_val)):
             if setup not in setups:
                 continue
-            for seed in SEEDS:
+            for seed in PG_SEEDS:
                 pre, obs, rmse = run_author(work, in_len, train_size, n_rows, seed, args.epochs)
                 origin = np.arange(train_size, train_size + pre.shape[1]) + in_len - 1      # day index of last input day
                 assert origin[-1] == T - OUT_LEN - 1, (origin[-1], T)
@@ -150,7 +150,7 @@ def main():
                                          'H': np.tile(np.repeat(HS, len(stations)), test_w.sum()),
                                          'station': np.tile(stations, test_w.sum() * len(HS)), 'pred': p.reshape(-1)})
                     m = c0.merge(long, on=['forecast_day', 'station', 'H'], how='left')
-                    assert m.pred.notna().all() and len(m) == len(c0), 'PGSTNN does not cover every PISTNN test cell'
+                    assert m.pred.notna().all() and len(m) == len(c0), 'PGSTNN does not cover every test cell of our model'
                     for h, gg in m.groupby('H'):
                         rows.append(dict(model='PGSTNN', in_len=in_len, setup=setup, selection=name, seed=seed, epoch=e + 1,
                                          H=int(h), **score(gg.do_obs, gg.pred)))
@@ -158,10 +158,10 @@ def main():
                 np.savez_compressed(OUT / 'preds' / f'pgstnn_{setup}_in{in_len}_s{seed}.npz', origins=idx[origin[test_w]].strftime('%Y-%m-%d').to_numpy(),
                                     stations=np.array(stations), H=np.array(HS), **keep)
                 print(f'in_len {in_len} {setup} seed {seed}: epochs chosen {dict((k, v + 1) for k, v in sel.items())}', flush=True)
-    # sanity: PISTNN's observed value equals the daily csv value at origin + H
+    # sanity: our model's observed value equals the daily csv value at origin + H
     yday = pd.DataFrame(np.load(work / 'data/y.npy')[:T, 0, :], index=idx, columns=stations)
     chk = c0.assign(csv=[yday.at[d + pd.Timedelta(days=int(h)), s] for d, s, h in zip(c0.forecast_day, c0.station, c0.H)])
-    log.append(f'check: PISTNN do_obs vs daily csv at origin + H over {len(chk)} cells: max |diff| = {abs(chk.do_obs - chk.csv).max():.3g} mg/L')
+    log.append(f'check: our model do_obs vs daily csv at origin + H over {len(chk)} cells: max |diff| = {abs(chk.do_obs - chk.csv).max():.3g} mg/L')
     df = pd.DataFrame(rows)
     df.to_csv(OUT / 'metrics_by_run.csv', index=False)
     keys = ['model', 'in_len', 'setup', 'selection', 'H']
@@ -170,10 +170,10 @@ def main():
     ms = pd.concat([g.mean().add_suffix('_mean'), g.std().add_suffix('_sd'), g.size().rename('n_seeds')], axis=1).reset_index()
     ms.to_csv(OUT / 'metrics_mean_sd.csv', index=False)
     (OUT / 'build_log.txt').write_text('\n'.join(log) + '\n')
-    out = ['# PGSTNN vs PISTNN on the shared GA task (generated by scripts/pgstnn_shared_task.py; do not edit by hand)', '',
+    out = ['# PGSTNN vs our model on the shared GA task (generated by scripts/pgstnn_shared_task.py; do not edit by hand)', '',
            f'Daily GA data, 24 stations, test origins {TEST0} .. 2022-04-02, target = origin + H, identical cells for every row (N per H in the CSV).',
            f'PGSTNN = the author code unchanged, author defaults except out_len 14, in_len, tr, seed, epochs = {args.epochs} (author default 100); seeds 2022, 1337, 42, 123, 7, 2024 (mean ± sd over 6).',
-           'PISTNN C_satcap = lab RTX 5070 runs, seeds 1337, 42, 123, 7, 2024 (mean ± sd over 5). RMSE in mg/L.',
+           'Our model (C_satcap): seeds 1337, 42, 123, 7, 2024 (mean ± sd over 5). RMSE in mg/L.',
            '"best_test_epoch (as authored)" picks the epoch on the test set and is optimistic; read "best_val_epoch" or "last_epoch" for a like-for-like row.', '']
     for col, label in (('R2_NSE', 'R2 = NSE'), ('RMSE', 'RMSE, mg/L'), ('KGE', 'KGE')):
         out += [f'**{label}**', '', '| model | in_len | set-up | epoch chosen by | ' + ' | '.join(f'H{h}' for h in HS) + ' |', '|---|---|---|---|' + '---|' * len(HS)]

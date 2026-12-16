@@ -148,7 +148,7 @@ def main():
     # MicroGM-PER-L (median 72, max 2082 in NWT_HF.parquet, verified
     # 2026-08-19) while GL4 LF sits near 3 ug/L. A 26x LF/HF discrepancy
     # in the SOURCE data (decision brief 2a); do not relabel without
-    # upstream evidence. Feeds the D3 corpus decision.
+    # upstream evidence. Feeds the corpus decision.
     CHLA_UGL_SOURCE_EXCEPTIONS = {"GL4_HF_wq_v3.csv"}
     chla_scale_violations = []
     for fname, df in dfs.items():

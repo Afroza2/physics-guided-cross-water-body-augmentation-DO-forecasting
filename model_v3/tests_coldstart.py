@@ -1,4 +1,4 @@
-"""CPU checks for --zero-shot, --target-history-days and --mendota-day (2026-11-20).
+"""Checks for --zero-shot, --target-history-days and --mendota-day.
 
     python model_v3/tests_coldstart.py
 
@@ -22,7 +22,7 @@ DD = Path(__file__).resolve().parents[1] / "data" / "all_wq_v3"
 TEST_DAYS, HORIZONS = 365, [1, 3, 5, 7, 14]
 
 
-class _Args:  # the BASE flags the lab batch uses
+class _Args:  # the BASE flags used by scripts/run_local_gpu.py
     impute, missing, window, target_mode, horizons_list = "linear", "d9", "days", "point", HORIZONS
 
 
@@ -74,9 +74,9 @@ def check_mendota_day():
 
 
 def check_zero_shot_device():
-    """Runs the real zero-shot path end to end (smoke roster, 1 epoch) on R.DEVICE: CUDA when available
-    (lab PC), else CPU. Regression test for the 2026-11-20 crash: the zero-shot model was never moved to
-    the device, so the test forward mixed cuda inputs with cpu weights."""
+    """Runs the real zero-shot path end to end (smoke roster: Mendota + Ohio, 1 epoch) on R.DEVICE: CUDA
+    when available, else CPU. Regression test for an earlier crash: the zero-shot model was never moved to
+    the device, so the test forward mixed CUDA inputs with CPU weights."""
     import subprocess
     import tempfile
     repo = Path(__file__).resolve().parents[1]
@@ -96,10 +96,9 @@ def check_zero_shot_device():
 if __name__ == "__main__":
     check_zero_shot_device()
     check_zero_shot("Mendota", "2016-01-01")
-    check_zero_shot("GA")
     check_zero_shot("Ohio")
     for n in (30, 90):
         check_history("Mendota", n, "2016-01-01")
-        check_history("GA", n)
+        check_history("Ohio", n)
     check_mendota_day()
     print("all cold-start checks passed")

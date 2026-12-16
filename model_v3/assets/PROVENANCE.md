@@ -1,16 +1,13 @@
 # model_v3/assets — provenance
 
-Portable, repo-relative edge-feature assets for the target water bodies. Copied
-into the repo (2026-08-24) so the code is OS-independent and survives `git pull`
-to the lab PC (the OS-independence hard rule). No absolute platform paths.
+Repo-relative edge-feature assets for the target water bodies. No absolute paths.
 
 ## GA_link_mtx_phy.xlsx (not included)
 - The directed river graph for the 24 Georgia stations comes from the PGSTNN authors' code files and is not redistributed here. Obtain it from the PGSTNN authors and place it at `model_v3/assets/GA_link_mtx_phy.xlsx` to run the Georgia experiments.
 
 ## Absent legacy assets (documented, not required)
 `GA_station_flowpath_COMID_final.xlsx` and
-`GA_adjacency_trueHydroseq_24km_joined.xlsx` do **not** exist on any non-Mac
-machine and are **not** needed: when the directed link matrix loads, the directed
+`GA_adjacency_trueHydroseq_24km_joined.xlsx` are not included and are **not** needed: when the directed link matrix loads, the directed
 branch never uses them (they only ever fed the legacy fallback distance). GA
 distance = link-matrix metres on links + haversine elsewhere. Their constants in
 `run.py` are kept as optional `assets/`-relative paths so a future drop-in is

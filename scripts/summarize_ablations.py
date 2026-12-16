@@ -1,15 +1,15 @@
-"""Summarize final_imp0 arms vs their references from saved preds.
+"""Summarize the ablations (runs without input interpolation) against their references, from saved predictions.
 
-Metrics per seed via journal_update_dec4.met (RMSE mg/L, MAE, R2, NSE, KGE),
+Metrics per seed via metrics.met (RMSE mg/L, MAE, R2, NSE, KGE),
 then mean +/- sd over the 5 seeds. Decision: |mean gap| > larger seed sd
-(RMSE and NSE each). Reference arms are looked up in every results/v3_rerun/*/gpu/preds dir.
+(RMSE and NSE each). Reference configurations are looked up in every results/v3_rerun/*/gpu/preds dir.
 """
 import sys, re
 from pathlib import Path
 import numpy as np, pandas as pd
 sys.path.insert(0, str(Path(__file__).parent))
 sys.argv = sys.argv[:1]
-import journal_update_dec4 as J
+import metrics as M  # noqa: E402
 import run_local_gpu as G
 
 REPO = Path(__file__).resolve().parents[1]
@@ -28,14 +28,14 @@ def frames(arm, t):
                 if 'do_obs' not in x: return None, None
                 x = x.dropna(subset=['do_obs', 'do_pred'])
                 if t == 'Ohio':
-                    x = x[x.station.str.lstrip('0') != J.OHIO_NO_TRAIN]
+                    x = x[x.station.str.lstrip('0') != M.OHIO_NO_TRAIN]
                 out.append(x)
             return out, d
     return None, None
 
 
 def stats(fr, h):
-    m = pd.DataFrame([J.met(f[f.H == h].do_obs, f[f.H == h].do_pred) for f in fr])
+    m = pd.DataFrame([M.met(f[f.H == h].do_obs, f[f.H == h].do_pred) for f in fr])
     return m.mean(), m.std(ddof=1)
 
 
@@ -62,4 +62,4 @@ df = pd.DataFrame(rows)
 df.to_csv(REPO / 'results/v3_rerun/final_imp0/rest_summary.csv', index=False)
 print(df[['arm', 'target', 'H', 'RMSE_ref', 'RMSE_arm', 'RMSE_sd_ref', 'RMSE_sd_arm', 'NSE_ref', 'NSE_arm', 'KGE_ref', 'KGE_arm', 'decision']].to_string(index=False))
 missing = [a for a in arms if 'cahaba' not in a and a not in set(df.arm)]
-print('arms with no reference found:', missing)
+print('configurations with no reference found:', missing)

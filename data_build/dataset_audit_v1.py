@@ -162,7 +162,7 @@ missing_report(mendota, "Mendota — ERA5_Transfer_Mendota.csv")
 # 3. Tolo 1997–2004 — merge WQ + ERA5
 # ─────────────────────────────────────────────
 print("\n>>> Loading Tolo 1997–2004 datasets and merging ...")
-tolo_wq  = pd.read_csv(BASE / "PISTNN-tolo/tolo_merged_1997_2004.csv")
+tolo_wq  = pd.read_csv(BASE / "tolo/tolo_merged_1997_2004.csv")
 tolo_era5 = pd.read_csv(BASE / "ERA5_Pretrain_Tolo_1997_2004.csv")
 
 # parse dates

@@ -46,7 +46,7 @@ def fetch(url, out):
         return
     for i in range(5):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "pistnn-data-build", "Accept-Encoding": "gzip"})
+            req = urllib.request.Request(url, headers={"User-Agent": "do-forecasting-data-build", "Accept-Encoding": "gzip"})
             with urllib.request.urlopen(req, timeout=300) as r:   # waterservices.usgs.gov answers 301 -> nwis.waterservices.usgs.gov; urllib follows it
                 raw = r.read()
                 if r.headers.get("Content-Encoding") == "gzip":

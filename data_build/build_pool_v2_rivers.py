@@ -6,7 +6,7 @@ Never writes into data/pretrain_pool_v1. No interpolation anywhere (gap filling 
 
     OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 codebase/.venv/bin/python data_build/build_pool_v2_rivers.py
 
-Selection rule (plan: scratchpad handoff-plan.md, 2026-12-01):
+Selection rule:
   candidates = eligible_usgs_river_donors.csv (244 USGS stream sites, >= 730 d run of daily DO+temp, gaps <= 3 d).
   exclude: (v1) already in pool v1; (a) same HUC8 as a target station or Mendota HUC8 07090002; (b) < 50 km from a
   target station; (c) longest gap<=3 run ends before 2010-01-01; (d) provisional share of DO days > 20 %

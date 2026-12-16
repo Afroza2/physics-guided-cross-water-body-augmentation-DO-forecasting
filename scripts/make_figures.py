@@ -1,17 +1,17 @@
-"""Draft v3 figures (2026-12-10), --impute none runs, 5 seeds.
+"""Figures of the paper, from runs without input interpolation (--impute none), 5 seeds.
 fig_gain_vs_data: NSE (mean +- sd over seeds) vs training-data regime (5 %, 20 %, full), without/with augmentation,
-  GA / Ohio / Mendota (own split), H = 7 and 14. Arms {C,ta}_{T05,T20,satcap}_pool2_imp0 in results/v3_rerun/imp0_v1.
+  GA / Ohio / Mendota (own split), H = 7 and 14. Configurations {C,ta}_{T05,T20,satcap}_pool2_imp0.
 fig_forecast_ts: Lake Mendota 14-day forecasts, 5 % regime, seed-mean prediction without vs with augmentation vs observed.
-Output: Overleaf_results_pack/figures/"""
+Output: results/figures/"""
 import sys
 from pathlib import Path
 import numpy as np, pandas as pd, matplotlib
 matplotlib.use('Agg'); import matplotlib.pyplot as plt
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts')); sys.argv = sys.argv[:1]
-import journal_update_dec4 as J  # noqa
-from stats_imp0 import IMP0, load  # noqa
-OUT = REPO.parent / 'Overleaf_results_pack/figures'; OUT.mkdir(parents=True, exist_ok=True)
+import metrics as M  # noqa: E402
+from bootstrap_stats import IMP0, load  # noqa
+OUT = REPO / 'results/figures'; OUT.mkdir(parents=True, exist_ok=True)
 REG = [('T05', '5 %'), ('T20', '20 %'), ('satcap', 'Full')]
 rows = []
 fig, ax = plt.subplots(2, 3, figsize=(10, 5.6), sharex=True)
@@ -22,7 +22,7 @@ for j, t in enumerate(['GA', 'Ohio', 'Mendota']):
             mu, sd = [], []
             for r, rl in REG:
                 fr = load(IMP0, f'{arm}_{r}_pool2_imp0', t)
-                v = np.array([J.met(f[f.H == h].do_obs, f[f.H == h].do_pred)['NSE'] for f in fr])
+                v = np.array([M.met(f[f.H == h].do_obs, f[f.H == h].do_pred)['NSE'] for f in fr])
                 mu.append(v.mean()); sd.append(v.std(ddof=1))
                 rows.append(dict(target=t, H=h, regime=rl, arm=arm, NSE_mean=v.mean(), NSE_sd=v.std(ddof=1)))
             a.errorbar(range(3), mu, yerr=sd, label=lab, color=c, marker=mk, capsize=3)

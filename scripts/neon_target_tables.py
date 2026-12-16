@@ -1,7 +1,7 @@
-"""NEON lakes (LIRO, PRPO; 2023 test year) for the per-target tables of draft v3 (2026-12-11).
-(1) Table 1 rows: same rule as journal_update_dec4.py section 2 (grid = every day from first to last DO record;
+"""NEON lakes (LIRO, PRPO; 2023 test year) for the per-target tables.
+(1) Data-summary rows (grid = every day from first to last DO record;
     missing % = share of grid days with no value); test period = min/max forecast_day of our predictions.
-(2) Per-horizon table like Tables 6-7: our method (ta_satcap_neon_imp0, full data, with augmentation), mean of 5 seeds,
+(2) Per-horizon table: our model (ta_satcap_neon_imp0, full data, with target augmentation), mean of 5 seeds,
     H = 1, 3, 5, 7, 14.
 Out: results/stats_imp0/v3_full_metric/neon_table1_rows.csv, neon_by_h.csv"""
 import sys
@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'scripts'))
-from stats_imp0 import FIX, load  # noqa: E402
+from bootstrap_stats import FIX, load  # noqa: E402
 from neon_challenge_compare import met  # noqa: E402
 OUT = REPO / 'results/stats_imp0/v3_full_metric'
 r1, r2 = [], []
