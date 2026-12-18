@@ -1,8 +1,9 @@
-# Python 3.12 or older: some pinned versions below have no Python 3.13 wheels.
+# Python 3.10.10. These are the versions used for every reported run, table and figure.
+# torch: CUDA 12.8 build (pip install torch==2.11.0 --extra-index-url https://download.pytorch.org/whl/cu128).
 numpy==2.0.2
 pandas==2.3.3
 scipy==1.13.1
 scikit-learn==1.6.1
-torch==2.8.0
-pyarrow==17.0.0
-matplotlib==3.9.2
+torch==2.11.0
+pyarrow==21.0.0
+matplotlib==3.9.4

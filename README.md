@@ -22,11 +22,11 @@ heterogeneous autoregressive (HAR) model, so that the model can be trained when 
 | `data_build/` | scripts that build each dataset from its public source |
 
 ## Requirements
-- Python 3.12 or older (some pinned packages have no Python 3.13 wheels).
+- Python 3.10 (the reported runs used Python 3.10.10 with torch 2.11.0, CUDA 12.8).
 - A CUDA GPU. The experiment runner stops if CUDA is not available; the tests run on the CPU.
 
 ```
-python3.12 -m venv .venv && . .venv/bin/activate
+python3.10 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 Install a CUDA build of PyTorch that matches your GPU if the default wheel does not.
