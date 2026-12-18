@@ -63,6 +63,14 @@ python scripts/run_local_gpu.py --batch allt --jobs 3      # Cahaba with limited
 ```
 Set `--jobs` to the number of runs that fit in GPU memory.
 
+Only the configurations in the batches above are used in the paper; `scripts/run_local_gpu.py` also defines
+configurations from earlier development that are kept for completeness. Configurations named
+`ta_*_cahaba_*_imp0` (without the `_bf` suffix) give the same Cahaba results as their `_bf` versions with this code.
+
+All runs fix the random seeds (NumPy and PyTorch) but do not force deterministic cuDNN kernels. Re-running on the
+same GPU and software versions reproduces the saved results exactly (checked on an NVIDIA RTX 5070 with the
+versions in `requirements.txt`); on other hardware, results can differ in the last digits.
+
 ### Reproducing the Cahaba results
 All Cahaba runs use the six-station daily panel `data/cahaba_v2/` (included). FSGCN does not name its five Cahaba
 stations, so every five-station set is run: set A = 02423130, 02423160, 02423496, 02423555, 02423647; set1 to set5 =

@@ -61,7 +61,7 @@ TARGET_START = {}  # target name -> "YYYY-MM-DD", set from --target-start in mai
 TRAIN_HIDE = None  # (lo, hi) share of window days hidden per training sample; None = off (--train-hide)
 SAT_CAP_Q = None  # --sat-cap: fine-tune DOsat bound = this quantile of the target's train DO/DOsat (None = bound at 1.0)
 SAT_CAP = 1.0     # current multiplier on DOsat in the saturation penalty; set per target, 1.0 in pretraining
-CAHABA_PANEL = "v1"   # --cahaba-panel: data/cahaba_<v1|v2>/Cahaba_wq_v3.csv
+CAHABA_PANEL = "v2"   # --cahaba-panel: data/cahaba_<v1|v2>/Cahaba_wq_v3.csv
 TARGET_STATIONS = {}  # --target-stations NAME=id1,id2: keep only these stations of a target; {} = off
 TARGET_KEEP = None  # share of target DO readings kept before the test period; None = all (--target-keep)
 MENDOTA_SOURCE = "merged"  # --mendota-source: "merged" = LF+HF (reference), "hf" = 1 m buoy file only (LakeBeD-matched)
@@ -3432,8 +3432,8 @@ def parse_args():
                     help="comma list added after the usual targets, e.g. Cahaba")
     ap.add_argument("--train-hide", dest="train_hide", default="",
                     help="lo,hi: hide this share of window days in each training sample, both phases (E4). Empty = off")
-    ap.add_argument("--cahaba-panel", dest="cahaba_panel", choices=["v1", "v2"], default="v1",
-                    help="Cahaba daily panel: v1 = data/cahaba_v1 (default), v2 = data/cahaba_v2 (adds Helena, West Blocton from IV)")
+    ap.add_argument("--cahaba-panel", dest="cahaba_panel", choices=["v1", "v2"], default="v2",
+                    help="Cahaba daily panel: v2 = data/cahaba_v2 (default; used for all reported results), v1 = data/cahaba_v1 (earlier 4-station panel, not distributed)")
     ap.add_argument("--target-stations", dest="target_stations", action="append", default=[],
                     help="NAME=id1,id2,... keep only these stations of a target (repeat or separate NAME=... groups with ';'). Default off")
     ap.add_argument("--target-keep", dest="target_keep", type=float, default=None,
