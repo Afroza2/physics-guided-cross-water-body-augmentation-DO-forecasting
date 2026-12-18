@@ -16,7 +16,7 @@ Only publicly available data are included. Everything else is rebuilt from its s
 
 | Not included | Why / how to obtain |
 |---|---|
-| GA river panel (`GA_stations_daily_wq_v3.csv`, `diel_features_v1/GA.csv`) and the GA river adjacency (`model_v3/assets/GA_link_mtx_phy.xlsx`) | obtained from the PGSTNN authors; the underlying stations are USGS sites (IDs in the descriptor table) and can be re-downloaded from USGS NWIS |
+| GA river panel (`GA_stations_daily_wq_v3.csv`, `diel_features_v1/GA.csv`) | not redistributable; obtained from the PGSTNN authors; the underlying stations are USGS sites (IDs in the descriptor table) and can be re-downloaded from USGS NWIS |
 | Tolo Harbour files | not used in the reported results |
 | raw FCR export (153 MB) | download from EDI; `data_build/` documents the processing |
 

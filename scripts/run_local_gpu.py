@@ -340,8 +340,7 @@ REQUIRED = ['model_v3/run.py', 'model_v3/data.py', 'model_v3/model.py', 'model_v
             'data/all_wq_v3/Ohio_wq_v3.csv', 'data/all_wq_v3/site_descriptors_v3.csv',
             'data/pretrain_pool_v1/site_descriptors_pool_v1_arch.csv', 'data/pretrain_pool_v1/harmonized/_descriptors.csv']
 # Georgia (GA) files: not distributed (obtained from the PGSTNN authors). Needed only by experiments that fine-tune on GA.
-GA_FILES = ['model_v3/assets/GA_link_mtx_phy.xlsx', 'data/all_wq_v3/GA_stations_daily_wq_v3.csv',
-            'data/diel_features_v1/GA.csv']
+GA_FILES = ['data/all_wq_v3/GA_stations_daily_wq_v3.csv', 'data/diel_features_v1/GA.csv']
 
 
 def uses_ga(arm):

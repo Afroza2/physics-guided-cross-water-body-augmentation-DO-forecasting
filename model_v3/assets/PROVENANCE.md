@@ -2,8 +2,9 @@
 
 Repo-relative edge-feature assets for the target water bodies. No absolute paths.
 
-## GA_link_mtx_phy.xlsx (not included)
-- The directed river graph for the 24 Georgia stations comes from the PGSTNN authors' code files and is not redistributed here. Obtain it from the PGSTNN authors and place it at `model_v3/assets/GA_link_mtx_phy.xlsx` to run the Georgia experiments.
+## GA_link_mtx_phy.xlsx (not included, not used)
+- A directed river graph for the Georgia stations is only read by the optional spatial module (`--spatial` other than `off`).
+  All reported experiments use `--spatial off`, so it is not needed to reproduce them.
 
 ## Absent legacy assets (documented, not required)
 `GA_station_flowpath_COMID_final.xlsx` and

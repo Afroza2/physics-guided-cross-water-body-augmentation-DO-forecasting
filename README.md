@@ -36,11 +36,11 @@ Public data are included in `data/`; `DATA_NOTE.md` lists each folder and its so
 `PROVENANCE.md` or `SOURCE.md`. Sources: LakeBeD-US (EDI), USGS NWIS (Ohio River, Cahaba River, pretraining rivers),
 NOAA NERRS, GLOS ERDDAP, EDI Falling Creek Reservoir, and NEON.
 
-The Georgia experiments need the GA station files and river adjacency matrix, which are not included; they are
-available from the PGSTNN authors. Place them at `model_v3/assets/GA_link_mtx_phy.xlsx`,
-`data/all_wq_v3/GA_stations_daily_wq_v3.csv` and `data/diel_features_v1/GA.csv` (reading the `.xlsx` also needs
-`pip install openpyxl`). Without these files the Georgia target is skipped and the Ohio, Cahaba, Mendota and NEON
-experiments run as normal.
+The Georgia (GA) station data are not included because they cannot be redistributed; they are available from the
+PGSTNN authors. Place them at `data/all_wq_v3/GA_stations_daily_wq_v3.csv` and `data/diel_features_v1/GA.csv`.
+Without these files the Georgia target is skipped and the Ohio, Cahaba, Mendota and NEON experiments run as normal.
+The Georgia results (including the comparison with PGSTNN) can therefore only be rebuilt with the GA data.
+Each site is forecast independently; no river adjacency matrix is used.
 
 ## Tests
 ```
