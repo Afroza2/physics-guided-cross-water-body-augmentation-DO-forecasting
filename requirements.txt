@@ -7,3 +7,8 @@ scikit-learn==1.6.1
 torch==2.11.0
 pyarrow==21.0.0
 matplotlib==3.9.4
+# site map (Figure 1) only
+geopandas==1.0.1
+pyogrio==0.13.0
+pyproj==3.7.1
+shapely==2.1.2

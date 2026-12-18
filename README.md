@@ -14,7 +14,7 @@ heterogeneous autoregressive (HAR) model, so that the model can be trained when 
 | `scripts/run_local_gpu.py` | all experiment configurations, run with 5 seeds (1337, 42, 123, 7, 2024) |
 | `scripts/results_tables.py`, `per_horizon_tables.py`, `supplement_tables.py` | result tables from the saved predictions (RMSE, R2 = NSE, KGE) |
 | `scripts/stats_main.py`, `bootstrap_stats.py` | paired moving-block bootstrap confidence intervals and p-values |
-| `scripts/make_figures.py` | figures |
+| `scripts/make_figures.py`, `paper_figures.py`, `make_site_map.py` | all figures of the paper (Figures 1 and 3-11) |
 | `scripts/compare_pgstnn.py`, `pgstnn_shared_task.py` | comparison with PGSTNN on the Georgia river stations |
 | `scripts/score_lakebed_match.py` | Lake Mendota scored under the LakeBeD-US protocol |
 | `scripts/fsgcn_hourly.py` | hourly Cahaba River task in the FSGCN setting |
@@ -109,7 +109,9 @@ python scripts/per_horizon_tables.py
 python scripts/supplement_tables.py
 python scripts/stats_main.py
 python scripts/bootstrap_stats.py
-python scripts/make_figures.py        # writes results/figures/
+python scripts/make_figures.py        # Figures 4 and 5
+python scripts/paper_figures.py       # Figures 3 and 6-11 (each with a CSV of every plotted value)
+python scripts/make_site_map.py       # Figure 1 (downloads the public-domain Natural Earth basemap on first use)
 ```
 
 License: Apache-2.0 (see LICENSE).
