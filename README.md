@@ -63,9 +63,8 @@ python scripts/run_local_gpu.py --batch allt --jobs 3      # Cahaba with limited
 ```
 Set `--jobs` to the number of runs that fit in GPU memory.
 
-Only the configurations in the batches above are used in the paper; `scripts/run_local_gpu.py` also defines
-configurations from earlier development that are kept for completeness. Configurations named
-`ta_*_cahaba_*_imp0` (without the `_bf` suffix) give the same Cahaba results as their `_bf` versions with this code.
+Only the runs started by the batches above are used in the paper; `scripts/run_local_gpu.py` also defines settings
+from earlier development that are kept for completeness.
 
 All runs fix the random seeds (NumPy and PyTorch) but do not force deterministic cuDNN kernels. Re-running on the
 same GPU and software versions reproduces the saved results exactly (checked on an NVIDIA RTX 5070 with the
@@ -80,18 +79,18 @@ python scripts/run_local_gpu.py --batch cahaba0 --jobs 3   # all six sets, witho
 python scripts/run_local_gpu.py --batch fixneon --jobs 3   # all six sets with augmentation; set A at 20 % data with augmentation (also runs the NEON lakes)
 python scripts/run_local_gpu.py --batch allt --jobs 3      # set A at 5 % data and last 30 days, without / with augmentation (also runs the ablations)
 ```
-| Paper result | Configurations (batch) |
-|---|---|
-| Table 8, Cahaba set A, our method | `ta_satcap_cahaba_setA_imp0_bf` (fixneon) |
-| Table 11, Cahaba rows: all data and 20 % | `C_satcap_cahaba_setA_imp0`, `C_T20_cahaba_setA_imp0` (cahaba0); `ta_satcap_cahaba_setA_imp0_bf`, `ta_T20_cahaba_setA_imp0_bf` (fixneon) |
-| Table 11, Cahaba rows: 5 % and last 30 days | `C_T05_cahaba_setA_imp0`, `C_hist30_cahaba_setA_imp0`, `ta_T05_cahaba_setA_imp0_bf`, `ta_hist30_cahaba_setA_imp0_bf` (allt) |
-| Tables 12 and 13, Cahaba rows (bootstrap) | same runs as Table 11 (`scripts/bootstrap_stats.py`) |
-| Table 14, Cahaba ablations | `*_allt` configurations (allt; `scripts/summarize_ablations_cahaba_neon.py`) |
-| Station-set range (Results text) and `cahaba_sets_r2_h3.csv` | `C_satcap_cahaba_<set>_imp0` (cahaba0), `ta_satcap_cahaba_<set>_imp0_bf` (fixneon); `scripts/cahaba_sets_r2_h3.py` |
-| Table 9, hourly Cahaba in the FSGCN setting | `python scripts/fsgcn_hourly.py` (data `data/cahaba_fsgcn_hourly_v2/`) |
+| Paper result | Runs | Batch, script |
+|---|---|---|
+| Table 7: Cahaba, set A, our model | set A, full data, with augmentation | `fixneon` |
+| Table 8: hourly Cahaba in the FSGCN setting | all six sets, trained from scratch on hourly data | `python scripts/fsgcn_hourly.py` |
+| Table 12: Cahaba rows of the ablations | set A, every ablation | `allt`; `scripts/summarize_ablations_cahaba_neon.py` |
+| Supplementary Table S2: Cahaba, limited data | set A at full data and 20 % | `cahaba0` (without augmentation), `fixneon` (with) |
+| Supplementary Table S2: Cahaba, limited data | set A at 5 % and with the last 30 days | `allt` |
+| Supplementary Tables S1 and S3: bootstrap tests | the same runs as Table S2 | `scripts/bootstrap_stats.py` |
+| Section 6: range across station sets | all six sets, full data, without and with augmentation | `cahaba0`, `fixneon`; `scripts/cahaba_sets_r2_h3.py` |
 
 ### NEON Forecasting Challenge comparison
-`scripts/neon_challenge_compare.py` and `scripts/neon_challenge_compare_multiyear.py` (Table 6) need the challenge
+`scripts/neon_challenge_compare.py` and `scripts/neon_challenge_compare_multiyear.py` (Tables 9 and 10) need the challenge
 files under `data/external/`, which are not included:
 - `data/external/neon_challenge_2023_zenodo11087208/`: challenge scores and targets from Zenodo record 11087208
   (https://zenodo.org/records/11087208).
