@@ -2,6 +2,7 @@
 fig_gain_vs_data: NSE (mean +- sd over seeds) vs training-data regime (5 %, 20 %, full), without/with augmentation,
   GA / Ohio / Mendota (own split), H = 7 and 14. Configurations {C,ta}_{T05,T20,satcap}_pool2_imp0.
 fig_forecast_ts: Lake Mendota 14-day forecasts, 5 % regime, seed-mean prediction without vs with augmentation vs observed.
+  fig_forecast_ts_mendota_open_water: the same series from the first forecast day after the winter gap.
 Output: results/figures/"""
 import sys
 from pathlib import Path
@@ -44,4 +45,23 @@ a.plot(o.index, o.values, 'k.', ms=3, label='Observed')
 a.set_ylabel('DO (mg/L)'); a.set_title('Lake Mendota, 14-day forecasts, 5 % of training data', fontsize=10); a.legend(fontsize=8)
 fig.tight_layout()
 for ext in ('png', 'pdf'): fig.savefig(OUT / f'fig_forecast_ts_mendota.{ext}', dpi=300)
+
+# same series from the first forecast day after the winter gap (the buoy is removed in winter), so the
+# open-water season is readable without zooming. Start = first date after the longest gap in the observations.
+import matplotlib.dates as mdates  # noqa: E402
+gap = o.index.to_series().diff().dt.days
+start = gap.idxmax()
+fig, a = plt.subplots(figsize=(10, 3.4))
+for arm, lab, c in [('C', 'Without augmentation', '#888888'), ('ta', 'With augmentation', '#1f5fa8')]:
+    fr = [f[f.H == 14].set_index('forecast_day').do_pred for f in load(IMP0, f'{arm}_T05_pool2_imp0', 'Mendota')]
+    m = pd.concat(fr, axis=1).mean(axis=1).sort_index().asfreq('D')
+    m = m[m.index >= start]
+    a.plot(m.index, m.values, color=c, lw=1.2, label=f'{lab} (mean of 5 seeds)')
+oo = o[o.index >= start]
+a.plot(oo.index, oo.values, 'k.', ms=3, label='Observed')
+a.xaxis.set_major_locator(mdates.MonthLocator()); a.xaxis.set_major_formatter(mdates.DateFormatter('%b %Y'))
+a.set_ylabel('DO (mg/L)'); a.set_title('Lake Mendota, 14-day forecasts, 5 % of training data', fontsize=10); a.legend(fontsize=8)
+fig.tight_layout()
+for ext in ('png', 'pdf'): fig.savefig(OUT / f'fig_forecast_ts_mendota_open_water.{ext}', dpi=300)
+print('open-water figure from', start.date(), 'to', oo.index.max().date(), '|', len(oo), 'observed days')
 print(pd.DataFrame(rows).round(3).to_string())

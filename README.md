@@ -109,7 +109,7 @@ python scripts/per_horizon_tables.py
 python scripts/supplement_tables.py
 python scripts/stats_main.py
 python scripts/bootstrap_stats.py
-python scripts/make_figures.py        # Figures 4 and 5
+python scripts/make_figures.py        # Figures 4 and 5 (plus Figure 5 from the end of the winter gap)
 python scripts/paper_figures.py       # Figures 3 and 6-11 (each with a CSV of every plotted value)
 python scripts/make_site_map.py       # Figure 1 (downloads the public-domain Natural Earth basemap on first use)
 ```
