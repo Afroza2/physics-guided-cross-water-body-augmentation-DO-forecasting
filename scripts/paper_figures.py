@@ -1,8 +1,10 @@
 """Result figures of the paper (numbering of the submitted PDF): Figures 3, 6, 7, 8, 9, 10, 11.
 
-Every plotted number is read from a result file under results/ (no hard-coded data values):
+Every plotted number is read from a result file under results/, except two published comparison values\n(LAKEBED_US_RMSE, FSGCN_REPORTED_RMSE) that are cited constants:
   Fig 3  fig_skill_vs_horizon               results/stats_imp0/tables_3_4_imp0.csv, v3_full_metric/neon_by_h.csv,
-                                            stats_imp0.csv (PGSTNN rows)
+                                            stats_imp0.csv (PGSTNN rows), neon_benchmark_v1/ (strongest NEON
+                                            submission), fsgcn_hourly_v1/summary_*.csv (hourly Cahaba); two
+                                            published values (LakeBeD-US, FSGCN) are cited constants
   Fig 6  fig_cahaba_neon_gain_vs_data       results/stats_imp0/supplement_imp0/S2_limited_data_five_metrics.csv
                                             (5 %, 20 %), stats_imp0.csv "T5 ... | All training data" rows (full record)
   Fig 7  fig_all_targets_by_data_share      same sources as Fig 6, plus the "Last 30 days" regime from S2
@@ -101,6 +103,40 @@ def stat_row(st, comparison, metric):
 
 
 # ------------------------------------------------------------------ Figure 3
+# Published comparison values that cannot be recomputed from this repository (cited in the paper):
+LAKEBED_US_RMSE = 1.40  # McAfee et al. 2025, ESSD 17:3141, Table 12: Mendota DO, testing split, pooled over 1-14 d (mg/L)
+FSGCN_REPORTED_RMSE = {5: 0.29, 10: 0.37, 15: 0.41}  # Qiao et al. 2025, IEEE TASE, Table III (Alabama), hourly (mg/L)
+FSGCN_DIR = RES / 'fsgcn_hourly_v1'
+NEON_DIR = RES / 'neon_benchmark_v1'
+
+
+def neon_strongest():
+    """Strongest NEON Challenge submission per lake and horizon (Table 9, first block): the model chosen as B in
+    multiyear_bootstrap_vs_best.csv, with its scores from multiyear_table.csv on the cells shared with our model
+    (2023-2025 test years; our side there is full data without augmentation, so these cells differ from Table 11)."""
+    bb = pd.read_csv(NEON_DIR / 'multiyear_bootstrap_vs_best.csv', dtype={'years': str})
+    mt = pd.read_csv(NEON_DIR / 'multiyear_table.csv', dtype={'years': str})
+    out = {}
+    for site in ('LIRO', 'PRPO'):
+        rows = {}
+        for h in HS:
+            b = bb[(bb.comparison == f'NEON3y {site} H{h}') & (bb.metric == 'RMSE')].iloc[0]
+            m = mt[(mt.site == site) & (mt.H == h) & (mt.challenge_model == b.B) & (mt.years == b.years)].iloc[0]
+            rows[h] = dict(RMSE=m.ch_RMSE, R2=m.ch_R2, NSE=m.ch_NSE)
+        out[site] = pd.DataFrame(rows).T.rename_axis('H')
+    return out
+
+
+def fsgcn_hourly_ours():
+    """Our hourly Cahaba RMSE at 5/10/15 h: mean over seeds per station set, then mean (and range) over the 6 sets,
+    from the summary files written by scripts/fsgcn_hourly.py; persistence from set A (it is the same for every seed)."""
+    import glob
+    s = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(str(FSGCN_DIR / 'summary_*_s*.csv')))])
+    ours = s[s.model == 'ours'].groupby(['H', 'set']).RMSE.mean().groupby('H').agg(['mean', 'min', 'max'])
+    pers = s[(s.model == 'persistence') & (s.set == 'A')].groupby('H').RMSE.first()
+    return ours, pers
+
+
 def fig_skill_vs_horizon():
     t34 = pd.read_csv(S0 / 'tables_3_4_imp0.csv', dtype={'table': str, 'H': str})
     neon = pd.read_csv(S0 / 'v3_full_metric/neon_by_h.csv')
@@ -114,33 +150,71 @@ def fig_skill_vs_horizon():
         d = t34[(t34.table == tab) & (t34.H.isin([str(h) for h in HS]))].copy()
         d['H'] = d.H.astype(int)
         series.append((label, d.set_index('H'), dict(color=color, marker=mk)))
-    for label, key, color, mk in [('Little Rock Lake, ours', 'Little Rock Lake (NEON)', '#cc4c3a', 'v'),
-                                  ('Prairie Pothole Lake, ours', 'Prairie Pothole (NEON)', '#6b8e23', 'P')]:
+    lake_col = {'LIRO': '#cc4c3a', 'PRPO': '#6b8e23'}
+    for label, key, site, mk in [('Little Rock Lake, ours', 'Little Rock Lake (NEON)', 'LIRO', 'v'),
+                                 ('Prairie Pothole Lake, ours', 'Prairie Pothole (NEON)', 'PRPO', 'P')]:
         d = neon[neon.target == key].set_index('H')
-        series.append((label, d, dict(color=color, marker=mk)))
+        series.append((label, d, dict(color=lake_col[site], marker=mk)))
     pg = pd.DataFrame({m: {h: stat_row(st, f'GA H{h}: algorithm vs PGSTNN', m).B_point for h in HS}
                        for m in cols}).rename_axis('H')
     series.append(('Georgia rivers, PGSTNN', pg, dict(color='#1f5fa8', marker='o', ls='--', mfc='white', lw=1.0)))
+    best = neon_strongest()
+    for site, mk in (('LIRO', 'v'), ('PRPO', 'P')):
+        series.append((f'{PLAIN[site]}, strongest NEON Challenge submission', best[site],
+                       dict(color=lake_col[site], marker=mk, ls='--', mfc='white', lw=1.0)))
 
-    fig, axs = plt.subplots(1, 3, figsize=(7.2, 4.1))
+    fig, axs = plt.subplots(1, 4, figsize=(9.6, 4.4), gridspec_kw=dict(width_ratios=[1, 1, 1, 0.8]))
     rows = []
-    handles = []
+    handles, labels = [], []
     for label, d, sty in series:
-        for ax, m in zip(axs, cols):
+        for ax, m in zip(axs[:3], cols):
             ln, = ax.plot(range(len(HS)), [d.loc[h, cols[m]] for h in HS], ms=4, lw=sty.get('lw', 1.2),
                           **{k: v for k, v in sty.items() if k != 'lw'})
             for h in HS:
                 rows.append(dict(panel=METRIC_LABEL[m], series=label, x=h, y=float(d.loc[h, cols[m]])))
-        handles.append(ln)
-    for ax, m in zip(axs, cols):
+        handles.append(ln); labels.append(label)
+    # LakeBeD-US reports one RMSE pooled over 1-14 days: draw it, and our pooled Mendota value, as levels
+    pooled = float(t34[(t34.table == '3') & (t34.H == '1-14 all')].RMSE.iloc[0])
+    ax = axs[0]
+    l1 = ax.axhline(LAKEBED_US_RMSE, color='black', ls=':', lw=1.2)
+    l2 = ax.axhline(pooled, color='#8a5cb8', ls=':', lw=1.2)
+    rows += [dict(panel=METRIC_LABEL['RMSE'], series='LakeBeD-US benchmark, Lake Mendota (pooled over 1-14 d)', x='1-14',
+                  y=LAKEBED_US_RMSE),
+             dict(panel=METRIC_LABEL['RMSE'], series='Lake Mendota, ours (pooled over 1-14 d)', x='1-14', y=pooled)]
+    handles += [l1, l2]
+    labels += ['LakeBeD-US benchmark, Lake Mendota (pooled 1-14 d)', 'Lake Mendota, ours (pooled 1-14 d)']
+    for ax, m in zip(axs[:3], cols):
         ax.set_xticks(range(len(HS)))
         ax.set_xticklabels(HS)
         ax.set_xlabel('Forecast horizon (days)')
         ax.set_ylabel(METRIC_LABEL[m])
         if m != 'RMSE':
             ax.axhline(0, color='#bbbbbb', lw=0.7, ls='--', zorder=0)
-    fig.legend(handles, [s[0] for s in series], loc='lower center', ncol=3, fontsize=7.5, frameon=False)
-    fig.subplots_adjust(left=0.08, right=0.99, top=0.98, bottom=0.30, wspace=0.38)
+    # hourly Cahaba panel (FSGCN setting)
+    ours_h, pers_h = fsgcn_hourly_ours()
+    ax = axs[3]
+    hh = list(FSGCN_REPORTED_RMSE)
+    e = ax.errorbar(hh, ours_h.loc[hh, 'mean'], yerr=[ours_h.loc[hh, 'mean'] - ours_h.loc[hh, 'min'],
+                    ours_h.loc[hh, 'max'] - ours_h.loc[hh, 'mean']], color='#e8a33d', marker='^', ms=4, lw=1.2,
+                    capsize=2)
+    f, = ax.plot(hh, [FSGCN_REPORTED_RMSE[h] for h in hh], color='black', marker='s', ms=4, ls='--', mfc='white', lw=1.0)
+    pz, = ax.plot(hh, pers_h.loc[hh].values, color=GREY, marker='x', ms=4, ls=':', lw=1.0)
+    for h in hh:
+        rows += [dict(panel='Cahaba River, hourly RMSE (mg/L)', series='Cahaba River, ours (mean of 6 station sets; '
+                      'bars = range across sets)', x=h, y=float(ours_h.loc[h, 'mean']),
+                      y_min=float(ours_h.loc[h, 'min']), y_max=float(ours_h.loc[h, 'max'])),
+                 dict(panel='Cahaba River, hourly RMSE (mg/L)', series='FSGCN (reported)', x=h, y=FSGCN_REPORTED_RMSE[h]),
+                 dict(panel='Cahaba River, hourly RMSE (mg/L)', series='Persistence (set A)', x=h,
+                      y=float(pers_h.loc[h]))]
+    ax.set_xticks(hh)
+    ax.set_xlabel('Horizon (hours)')
+    ax.set_ylabel('Hourly Cahaba RMSE (mg/L)')
+    ax.set_ylim(0, None)
+    handles += [e, f, pz]
+    labels += ['Cahaba River hourly, ours (range over 6 station sets)', 'Cahaba River hourly, FSGCN (reported)',
+               'Cahaba River hourly, persistence']
+    fig.legend(handles, labels, loc='lower center', ncol=3, fontsize=7, frameon=False)
+    fig.subplots_adjust(left=0.06, right=0.99, top=0.98, bottom=0.36, wspace=0.42)
     save(fig, 'fig_skill_vs_horizon', rows)
 
 
