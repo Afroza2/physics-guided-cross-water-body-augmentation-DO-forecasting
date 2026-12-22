@@ -141,7 +141,7 @@ def fig_skill_vs_horizon():
     for label, tab, color, mk in [('Georgia rivers, ours', '2', '#1f5fa8', 'o'),
                                   ('Ohio rivers, ours', '4a', '#1b9e8a', 's'),
                                   ('Cahaba River, ours', '4b', '#e8a33d', '^'),
-                                  ('Lake Mendota (LakeBeD protocol), ours', '3', '#8a5cb8', 'D')]:
+                                  ('Lake Mendota (LakeBeD-US setup), ours', '3', '#8a5cb8', 'D')]:
         d = t34[(t34.table == tab) & (t34.H.isin([str(h) for h in HS]))].copy()
         d['H'] = d.H.astype(int)
         series.append((label, d.set_index('H'), dict(color=color, marker=mk)))
@@ -188,7 +188,25 @@ def fig_skill_vs_horizon():
         ax.set_ylabel(METRIC_LABEL[m])
         if m != 'RMSE':
             ax.axhline(0, color='#bbbbbb', lw=0.7, ls='--', zorder=0)
-    fig.legend(handles, labels, loc='lower center', ncol=3, fontsize=7, frameon=False)
+    # legend grouped by comparison: one titled block per group
+    by = dict(zip(labels, handles))
+    lr, pp = PLAIN['LIRO'], PLAIN['PRPO']
+    groups = [
+        ('Our model, all test days', 0.07, [(k, k.replace(', ours', '')) for k in labels[:6]]),
+        ('NEON lakes, scored on the same days', 0.37,
+         [(f'{s}, {k}', f'{s}, {n}') for s in (lr, pp)
+          for k, n in (('ours (same shared days)', 'ours'),
+                       ('strongest NEON submission (shared days)', 'strongest NEON submission'))]),
+        ('Other comparisons', 0.70,
+         [('Georgia rivers, PGSTNN', 'Georgia rivers, PGSTNN'),
+          ('LakeBeD-US benchmark, Lake Mendota (pooled 1-14 d)', 'Lake Mendota, LakeBeD-US (pooled 1\u201314 d)'),
+          ('Lake Mendota, ours (pooled 1-14 d)', 'Lake Mendota, ours (pooled 1\u201314 d)')])]
+    assert sum(len(g[2]) for g in groups) == len(labels)  # every plotted line is in the legend
+    for title, x, items in groups:
+        leg = fig.legend([by[k] for k, _ in items], [n for _, n in items], title=title, loc='upper left',
+                         bbox_to_anchor=(x, 0.25), fontsize=7.5, title_fontsize=8, frameon=False, alignment='left',
+                         borderaxespad=0)
+        leg.get_title().set_fontweight('bold')
     fig.subplots_adjust(left=0.07, right=0.99, top=0.98, bottom=0.36, wspace=0.3)
     save(fig, 'fig_skill_vs_horizon', rows)
 
@@ -344,7 +362,7 @@ def fig_bootstrap_ci():
     # (series, comparison-name template, horizons, colour, marker)
     groups = [('Georgia rivers, ours vs PGSTNN', 'GA H{h}: algorithm vs PGSTNN', HS, BLUE, 's'),
               ('Georgia rivers, augmentation on vs off', 'GA H{h}: aug ON vs OFF', HS, GREY, 'o'),
-              ('Lake Mendota (LakeBeD protocol), augmentation on vs off',
+              ('Lake Mendota (LakeBeD-US setup), augmentation on vs off',
                'Mendota H1-14 pooled (LakeBeD protocol): aug ON vs OFF', [None], '#333333', 'D')]
     ylabels, pos = [], []
     y = 0
